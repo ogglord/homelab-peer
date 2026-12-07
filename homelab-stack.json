@@ -1,74 +1,71 @@
 {
-  "version": 10,
+  "$schema": "https://homelab-ngx.com/schema/stack-1.json",
+  "version": "1.0",
   "name": "peer",
   "nixpkgs": "nixos-unstable",
   "icon": "icon.svg",
-  "routes": [{ "host": "peer", "port": 8080 }],
-  "gpu": false,
-  "egress": [
-    { "to": "$HEMMA_ADDRESS", "port": 8788, "proto": "tcp" },
-    { "to": "$HEMMA_ADDRESS", "port": 41641, "proto": "udp" },
-    { "to": "host", "port": 41641, "proto": "udp" }
-  ],
-  "ports": [],
-  "containers": false,
   "services": [{ "unit": "peer-hub.service", "icon": "icon.svg" }],
+  "grants": {
+    "routes": [{ "host": "peer", "port": 8080 }],
+    "egress": [
+      { "to": "$HEMMA_ADDRESS", "port": 8788 },
+      { "to": "$HEMMA_ADDRESS", "port": 41641, "proto": "udp" },
+      { "to": "host", "port": 41641, "proto": "udp" }
+    ]
+  },
   "variables": [
     {
       "name": "PEER_HUB_TAILSCALE_CLIENT_SECRET",
       "kind": "secret",
-      "description": "Tailscale OAuth client secret (tskey-client-…) with the Auth Keys write scope on tag:homelab-hub; the hub mints its node's auth key with it.",
-      "required": true
+      "required": true,
+      "description": "Tailscale OAuth client secret (tskey-client-…) with the Auth Keys write scope on tag:homelab-hub; the hub mints its node's auth key with it."
     },
     {
       "name": "HEMMA_ADDRESS",
       "kind": "address",
+      "required": true,
       "single": true,
-      "description": "IPv4 address of the Home Assistant box that runs the Hemma add-on (port 8788). The hub reaches Hemma there, and the box's Tailscale directly on UDP 41641.",
-      "required": true
+      "description": "IPv4 address of the Home Assistant box that runs the Hemma add-on (port 8788). The hub reaches Hemma there, and the box's Tailscale directly on UDP 41641."
     },
     {
       "name": "HEMMA_TOKEN",
       "kind": "secret",
-      "description": "Bearer token of the Hemma hub on the Home Assistant box, which the hub uses to prompt the approver phone and read its decisions.",
-      "required": true
+      "required": true,
+      "description": "Bearer token of the Hemma hub on the Home Assistant box, which the hub uses to prompt the approver phone and read its decisions."
     },
     {
       "name": "HEMMA_CERT_SHA256",
       "kind": "env",
-      "description": "SHA-256 (hex) of the Hemma add-on's self-signed certificate (DER), which the hub pins. Not secret.",
-      "required": true
+      "required": true,
+      "description": "SHA-256 (hex) of the Hemma add-on's self-signed certificate (DER), which the hub pins. Not secret."
     },
     {
       "name": "OIDC_ISSUER",
       "kind": "env",
-      "description": "Pocket ID's address, the issuer the peer page signs in with, such as https://auth.example.com.",
-      "required": true
+      "required": true,
+      "description": "Pocket ID's address, the issuer the peer page signs in with, such as https://auth.example.com."
     },
     {
       "name": "OIDC_CLIENT_ID",
       "kind": "env",
-      "description": "Client ID of the peer page's OIDC client in Pocket ID (callback URL https://peer.<domain>/auth/callback).",
-      "required": true
+      "required": true,
+      "description": "Client ID of the peer page's OIDC client in Pocket ID (callback URL https://peer.<domain>/auth/callback)."
     },
     {
       "name": "OIDC_CLIENT_SECRET",
       "kind": "secret",
-      "description": "Client secret of the peer page's OIDC client in Pocket ID.",
-      "required": true
+      "required": true,
+      "description": "Client secret of the peer page's OIDC client in Pocket ID."
     },
     {
       "name": "OIDC_ADMIN_GROUP",
       "kind": "env",
-      "description": "The Pocket ID group whose members may sign in to the peer page, enrol the approver phone and remove it.",
-      "required": true
+      "required": true,
+      "description": "The Pocket ID group whose members may sign in to the peer page, enrol the approver phone and remove it."
     }
   ],
   "backup": {
     "folders": [{ "label": "Hub database and network identity", "path": "/var/lib/peer-hub" }]
   },
-  "health": {
-    "units": ["peer-hub.service"],
-    "http": { "port": 8080, "path": "/healthz" }
-  }
+  "health": { "http": { "port": 8080, "path": "/healthz" } }
 }
