@@ -4,7 +4,7 @@
   "name": "peer",
   "nixpkgs": "nixos-unstable",
   "icon": "icon.svg",
-  "services": [{ "unit": "peer-hub.service", "icon": "icon.svg" }],
+  "services": [{ "unit": "peer-hub.service", "icon": "icon.svg", "package": "peer-hub" }],
   "grants": {
     "routes": [{ "host": "peer", "port": 8080 }],
     "egress": [

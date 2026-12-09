@@ -39,7 +39,10 @@
         { pkgs, ... }:
         {
           imports = [ ./stack.nix ];
-          _module.args.peerHub = (packagesFor pkgs).peer-hub;
+          nixpkgs.overlays = [
+            (final: _: { peer-hub = (packagesFor final).peer-hub; })
+          ];
+          _module.args.peerHub = pkgs.peer-hub;
         };
 
       devShells = forAll (pkgs: {
