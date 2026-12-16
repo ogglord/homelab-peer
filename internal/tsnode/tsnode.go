@@ -19,6 +19,8 @@ import (
 	"github.com/ogglord/homelab-peer/internal/peer"
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
@@ -32,9 +34,16 @@ type NodeConfig struct {
 	WGPort   int // WireGuard UDP port
 }
 
-// upWait bounds the first wait for the node to reach running before its
-// state is reported; the node keeps trying afterwards.
+// upWait bounds each wait for the node to reach running before its state is
+// reported; while the node stays stuck, reportNotUp runs again every upWait.
 const upWait = 60 * time.Second
+
+// statusClient is the slice of *local.Client used to inspect the node's
+// backend state and saved profile while waiting to come up.
+type statusClient interface {
+	StatusWithoutPeers(context.Context) (*ipnstate.Status, error)
+	ProfileStatus(context.Context) (ipn.LoginProfile, []ipn.LoginProfile, error)
+}
 
 // ReadClientSecret reads the OAuth client secret. ok is false, with no
 // error, when the path is empty, the file is absent, or it holds an empty or
@@ -84,7 +93,7 @@ func (n *Node) Run(ctx context.Context) {
 		ClientSecret:  n.secret + "?ephemeral=false&preauthorized=true",
 		AdvertiseTags: []string{n.cfg.Tag},
 		Port:          uint16(n.cfg.WGPort),
-		UserLogf:      func(format string, a ...any) { n.log.Info(fmt.Sprintf(format, a...)) },
+		UserLogf:      func(format string, a ...any) { logUser(n.log, format, a...) },
 	}
 	defer srv.Close()
 
@@ -96,20 +105,12 @@ func (n *Node) Run(ctx context.Context) {
 	}
 	n.lc.Store(lc)
 
-	upCtx, cancel := context.WithTimeout(ctx, upWait)
-	st, err := srv.Up(upCtx)
-	cancel()
+	st, err := n.waitUntilUp(ctx, srv.Up, lc, upWait)
 	if err != nil {
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() == nil {
+			n.fail("bring tailnet node up", err)
 		}
-		n.reportNotUp(ctx, lc, err)
-		if st, err = srv.Up(ctx); err != nil {
-			if ctx.Err() == nil {
-				n.fail("bring tailnet node up", err)
-			}
-			return
-		}
+		return
 	}
 
 	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", n.cfg.Port))
@@ -122,7 +123,7 @@ func (n *Node) Run(ctx context.Context) {
 		ips = append(ips, ip.String())
 	}
 	n.svc.SetState(peer.StateRunning, "", ips)
-	n.log.Info("peer hub listening", "node", n.cfg.Hostname, "ips", ips, "port", n.cfg.Port)
+	n.logListening(ctx, lc, st, ips)
 
 	hs := &http.Server{
 		Handler:           peer.AgentHandler(n.svc, tsnetIdentity{n}, n.log),
@@ -142,19 +143,155 @@ func (n *Node) Run(ctx context.Context) {
 	}
 }
 
-// reportNotUp records why the node is not running after the bounded wait.
-func (n *Node) reportNotUp(ctx context.Context, lc *local.Client, upErr error) {
-	state, detail := peer.StateStarting, "tailnet node not running yet"
-	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if st, err := lc.StatusWithoutPeers(sctx); err == nil {
-		switch st.BackendState {
-		case "NeedsLogin", "NeedsMachineAuth":
-			state, detail = peer.StateUnauthorized, "tailnet node is not authorised ("+st.BackendState+")"
+// waitUntilUp waits for the node to reach running, reporting its backend
+// state and saved tailnet every wait interval while it remains stuck.
+func (n *Node) waitUntilUp(ctx context.Context, up func(context.Context) (*ipnstate.Status, error), lc statusClient, wait time.Duration) (*ipnstate.Status, error) {
+	for {
+		upCtx, cancel := context.WithTimeout(ctx, wait)
+		st, err := up(upCtx)
+		cancel()
+		if err == nil {
+			return st, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		n.reportNotUp(ctx, lc, err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
 		}
 	}
-	n.log.Warn("peer hub node not running", "state", state, "error", upErr)
-	n.svc.SetState(state, detail, nil)
+}
+
+// logListening logs the tailnet, node name, IPs and port once the node is up.
+func (n *Node) logListening(ctx context.Context, lc statusClient, st *ipnstate.Status, ips []string) {
+	tailnet := tailnetFromStatus(st)
+	if tailnet == "" && lc != nil {
+		tailnet = savedTailnet(ctx, lc)
+	}
+	node := nodeNameFromStatus(st, n.cfg.Hostname)
+	attrs := make([]any, 0, 8)
+	if tailnet != "" {
+		attrs = append(attrs, "tailnet", tailnet)
+	}
+	attrs = append(attrs, "node", node, "ips", ips, "port", n.cfg.Port)
+	n.log.Info("peer hub listening", attrs...)
+}
+
+// reportNotUp records why the node is not running after a bounded wait.
+func (n *Node) reportNotUp(ctx context.Context, lc statusClient, upErr error) {
+	state, detail := peer.StateStarting, "tailnet node not running yet"
+	backendState := "unknown"
+	var tailnet string
+
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if lc != nil {
+		if st, err := lc.StatusWithoutPeers(sctx); err == nil && st != nil {
+			if st.BackendState != "" {
+				backendState = st.BackendState
+			}
+			tailnet = tailnetFromStatus(st)
+			switch st.BackendState {
+			case "NeedsLogin", "NeedsMachineAuth":
+				state, detail = peer.StateUnauthorized, "tailnet node is not authorised ("+st.BackendState+")"
+			default:
+				if st.BackendState != "" {
+					detail = "tailnet node not running yet (" + st.BackendState + ")"
+				}
+			}
+		}
+		if tailnet == "" {
+			tailnet = savedTailnet(sctx, lc)
+		}
+	}
+
+	attrs := []any{"state", state, "backend_state", backendState}
+	if tailnet != "" {
+		attrs = append(attrs, "tailnet", tailnet)
+	}
+	attrs = append(attrs, "error", upErr)
+	n.log.Warn("peer hub node not running", attrs...)
+	if n.svc != nil {
+		n.svc.SetState(state, detail, nil)
+	}
+}
+
+func savedTailnet(ctx context.Context, lc statusClient) string {
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cur, all, err := lc.ProfileStatus(pctx)
+	if err != nil {
+		return ""
+	}
+	return tailnetFromProfiles(cur, all)
+}
+
+func tailnetFromStatus(st *ipnstate.Status) string {
+	if st == nil {
+		return ""
+	}
+	if st.CurrentTailnet != nil {
+		if st.CurrentTailnet.Name != "" {
+			return st.CurrentTailnet.Name
+		}
+		if st.CurrentTailnet.MagicDNSSuffix != "" {
+			return st.CurrentTailnet.MagicDNSSuffix
+		}
+	}
+	return st.MagicDNSSuffix
+}
+
+func tailnetFromProfiles(current ipn.LoginProfile, all []ipn.LoginProfile) string {
+	if t := tailnetFromProfile(current); t != "" {
+		return t
+	}
+	for _, p := range all {
+		if t := tailnetFromProfile(p); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func tailnetFromProfile(p ipn.LoginProfile) string {
+	if p.NetworkProfile.DomainName != "" {
+		return p.NetworkProfile.DomainName
+	}
+	if p.NetworkProfile.MagicDNSName != "" {
+		return p.NetworkProfile.MagicDNSName
+	}
+	return p.NetworkProfile.DisplayName
+}
+
+func nodeNameFromStatus(st *ipnstate.Status, fallback string) string {
+	if st != nil && st.Self != nil {
+		if dns := strings.TrimSuffix(st.Self.DNSName, "."); dns != "" {
+			return dns
+		}
+		if st.Self.HostName != "" {
+			return st.Self.HostName
+		}
+	}
+	return fallback
+}
+
+// logUser forwards tsnet's UserLogf messages to log, dropping lines that
+// contain URLs or Tailscale keys so login URLs, auth keys and client secrets
+// are never logged.
+func logUser(log *slog.Logger, format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	if containsSensitiveLog(msg) {
+		return
+	}
+	log.Info(msg)
+}
+
+func containsSensitiveLog(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "http://") ||
+		strings.Contains(lower, "https://") ||
+		strings.Contains(lower, "tskey-")
 }
 
 func (n *Node) fail(what string, err error) {
