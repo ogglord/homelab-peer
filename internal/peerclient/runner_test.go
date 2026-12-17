@@ -215,8 +215,8 @@ type failingHub struct {
 	err error
 }
 
-func (h *failingHub) Park(context.Context, peerclient.ParkRequest) error         { return h.err }
-func (h *failingHub) PostResult(context.Context, peerclient.ResultRequest) error { return h.err }
+func (h *failingHub) Park(context.Context, peerclient.ParkPost) error         { return h.err }
+func (h *failingHub) PostResult(context.Context, peerclient.ResultPost) error { return h.err }
 
 // The outbox keeps a report the hub could not take and names its request
 // (dashes and all), drops one the hub refused for good, and drops on demand.
@@ -230,16 +230,13 @@ func TestOutboxPendingAndDrop(t *testing.T) {
 	down := &failingHub{err: &peerclient.UnreachableError{Hub: "x", Err: errors.New("connection refused")}}
 	gone := &failingHub{err: &peerclient.Problem{Status: 409, Code: peerclient.CodeNotRunning}}
 
-	ref := func(id string) peerclient.RunRef {
-		return peerclient.RunRef{RequestID: id, Attempt: 1, Instance: "i", Token: "t"}
-	}
-	if err := ob.Post(ctx, down, peerclient.ResultRequest{RunRef: ref("req-a-1"), Outcome: peerclient.RunDone}); err == nil {
+	if err := ob.Post(ctx, down, peerclient.ResultPost{RequestID: "req-a-1", Attempt: 1, Instance: "i", Outcome: peerclient.RunDone}); err == nil {
 		t.Fatal("post to an unreachable hub succeeded")
 	}
-	if err := ob.PostPark(ctx, down, peerclient.ParkRequest{RunRef: ref("req-b"), Tool: "Bash"}); err == nil {
+	if err := ob.PostPark(ctx, down, peerclient.ParkPost{RequestID: "req-b", Attempt: 1, Instance: "i", RunToken: "t", Tool: "Bash"}); err == nil {
 		t.Fatal("park to an unreachable hub succeeded")
 	}
-	if err := ob.PostPark(ctx, gone, peerclient.ParkRequest{RunRef: ref("req-c"), Tool: "Bash"}); err == nil {
+	if err := ob.PostPark(ctx, gone, peerclient.ParkPost{RequestID: "req-c", Attempt: 1, Instance: "i", RunToken: "t", Tool: "Bash"}); err == nil {
 		t.Fatal("refused park succeeded")
 	}
 	if got := ob.Pending(); !slices.Equal(got, []string{"req-a-1", "req-b"}) {

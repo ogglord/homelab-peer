@@ -267,7 +267,7 @@ func TestRunClassifierDecides(t *testing.T) {
 	if o.State != peerclient.RunParked || o.Park == nil || o.Park.Reason != "reboots the router" || !strings.Contains(string(o.Park.Input), "reboot") {
 		t.Fatalf("outcome %+v park %+v", o, o.Park)
 	}
-	if p := o.ParkReport(testRef); p.Kind != peerclient.ParkStep || p.Reason != "reboots the router" || p.Hash != o.Park.Hash || p.UsedSeconds != o.UsedSeconds {
+	if p := o.ParkReport(testRef); p.Kind != peerclient.ParkStep || p.Reason != "reboots the router" || p.StepHash != strings.TrimPrefix(o.Park.Hash, "sha256:") || p.UsedSeconds != o.UsedSeconds {
 		t.Fatalf("park report %+v", p)
 	}
 }
@@ -328,7 +328,7 @@ func TestRunBudgetParksLimit(t *testing.T) {
 		t.Fatalf("outcome %+v park %+v", o, o.Park)
 	}
 	p := o.ParkReport(testRef)
-	if p.Kind != peerclient.ParkLimit || p.Tool != "" || p.Step != "" || p.Hash != "" || p.SpentUSD != 2 || p.UsedSeconds < 1 || !strings.Contains(p.Reason, "cost allowance") {
+	if p.Kind != peerclient.ParkLimit || p.Tool != "" || p.Step != "" || p.StepHash != "" || p.SpentUSD != 2 || p.UsedSeconds < 1 || !strings.Contains(p.Reason, "cost allowance") {
 		t.Fatalf("park report %+v", p)
 	}
 }

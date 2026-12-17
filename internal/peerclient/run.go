@@ -39,40 +39,10 @@ func RunRefFromEnv(env func(string) string) (RunRef, error) {
 	return ref, nil
 }
 
-// ParkRequest reports a park: a blocked step (Kind ParkStep, the default),
-// or a run that reached its cost or time allowance (Kind ParkLimit, with no
-// tool, step or hash).
-type ParkRequest struct {
-	RunRef
-	Kind        string  `json:"kind,omitempty"`
-	Tool        string  `json:"tool,omitempty"`
-	Step        string  `json:"step,omitempty"` // scrubbed
-	Hash        string  `json:"hash,omitempty"`
-	Reason      string  `json:"reason,omitempty"` // one line, at most 300 characters
-	Grantable   bool    `json:"grantable,omitempty"`
-	SpentUSD    float64 `json:"spent_usd,omitempty"`
-	UsedSeconds int64   `json:"used_seconds,omitempty"`
-}
-
-// ResultRequest is a run's derived outcome, scrubbed.
-type ResultRequest struct {
-	RunRef
-	Outcome     string      `json:"outcome"` // done, failed, parked
-	Summary     string      `json:"summary,omitempty"`
-	Actions     []string    `json:"actions,omitempty"`
-	Reason      string      `json:"reason,omitempty"`
-	Code        string      `json:"code,omitempty"` // failed only: the hub's reason code
-	SessionID   string      `json:"session_id,omitempty"`
-	Park        *ParkRecord `json:"park,omitempty"`
-	SpentUSD    float64     `json:"spent_usd,omitempty"`
-	UsedSeconds int64       `json:"used_seconds,omitempty"`
-}
-
-// HubRunAPI is the hub's run-scoped operations as the run side needs them;
-// the integration maps them onto the hub's wire operations.
+// HubRunAPI is the hub's run-scoped operations as the run side needs them.
 type HubRunAPI interface {
-	Park(ctx context.Context, r ParkRequest) error
-	PostResult(ctx context.Context, r ResultRequest) error
+	Park(ctx context.Context, p ParkPost) error
+	PostResult(ctx context.Context, p ResultPost) error
 }
 
 // Launcher defaults. A request's run takes its budget and deadline from the
@@ -136,7 +106,6 @@ type RunSpec struct {
 type Outcome struct {
 	State   string // RunDone, RunFailed, RunParked
 	Summary string
-	Actions []string
 	Reason  string // why, for failed and parked
 	// Code is a failure's reason code on the hub (PeerRequestReason):
 	// ReasonRunFailed, ReasonNoOutput or ReasonInvalidOutput.
@@ -150,19 +119,40 @@ type Outcome struct {
 	UsedSeconds int64
 }
 
-func (o Outcome) Result(ref RunRef) ResultRequest {
-	return ResultRequest{RunRef: ref, Outcome: o.State, Summary: o.Summary,
-		Actions: o.Actions, Reason: o.Reason, Code: o.Code, SessionID: o.SessionID, Park: o.Park,
-		SpentUSD: o.SpentUSD, UsedSeconds: o.UsedSeconds}
+// Result maps a derived outcome onto the hub's result: a failure's reason
+// code goes in Reason, and its reason text (naming the session) leads Summary.
+func (o Outcome) Result(ref RunRef) ResultPost {
+	p := ResultPost{
+		RequestID: ref.RequestID, Attempt: int64(ref.Attempt), Instance: ref.Instance,
+		Outcome: o.State, Summary: o.Summary, SpentUSD: o.SpentUSD, UsedSeconds: o.UsedSeconds,
+	}
+	if p.Outcome == RunFailed {
+		p.Reason = o.Code
+		if p.Reason == "" {
+			p.Reason = ReasonRunFailed
+		}
+		if o.Reason != "" {
+			p.Summary = strings.TrimSpace(o.Reason + "\n" + o.Summary)
+		}
+	}
+	p.Summary = truncRunes(p.Summary, maxSummaryRunes)
+	return p
 }
 
 // ParkReport is a parked outcome as the hub's park.
-func (o Outcome) ParkReport(ref RunRef) ParkRequest {
-	p := ParkRequest{RunRef: ref, Kind: ParkStep, Reason: o.Park.Reason, SpentUSD: o.SpentUSD, UsedSeconds: o.UsedSeconds}
+func (o Outcome) ParkReport(ref RunRef) ParkPost {
+	p := ParkPost{
+		RequestID: ref.RequestID, Attempt: int64(ref.Attempt), Instance: ref.Instance, RunToken: ref.Token,
+		Kind: ParkStep, Reason: truncRunes(o.Park.Reason, maxParkReason),
+		SpentUSD: o.SpentUSD, UsedSeconds: o.UsedSeconds,
+	}
 	if o.Park.Kind == ParkLimit {
 		p.Kind = ParkLimit
 	} else {
-		p.Tool, p.Step, p.Hash, p.Grantable = o.Park.Tool, o.Park.Step(), o.Park.Hash, o.Park.Grantable
+		p.Tool = o.Park.Tool
+		p.Step = o.Park.Step()
+		p.StepHash = strings.TrimPrefix(o.Park.Hash, stepHashPrefix)
+		p.Grantable = o.Park.Grantable
 	}
 	return p
 }
@@ -367,7 +357,7 @@ func (l *Launcher) deriveState(parkFile, stopReason string, deadline time.Durati
 			return limit("reached the request's cost allowance")
 		}
 		if s, ok := parseStructured(res.StructuredOutput); ok {
-			o := Outcome{State: s.Outcome, Summary: s.Summary, Actions: s.Actions, SessionID: sessionID}
+			o := Outcome{State: s.Outcome, Summary: s.Summary, SessionID: sessionID}
 			if o.State == RunFailed {
 				o.Code = ReasonRunFailed
 			}

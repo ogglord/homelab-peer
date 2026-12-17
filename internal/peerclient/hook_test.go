@@ -93,12 +93,12 @@ func TestRulesMatch(t *testing.T) {
 
 // countingHub records the parks reported to it.
 type countingHub struct {
-	parks []peerclient.ParkRequest
+	parks []peerclient.ParkPost
 }
 
-func (h *countingHub) PostResult(context.Context, peerclient.ResultRequest) error { return nil }
+func (h *countingHub) PostResult(context.Context, peerclient.ResultPost) error { return nil }
 
-func (h *countingHub) Park(_ context.Context, p peerclient.ParkRequest) error {
+func (h *countingHub) Park(_ context.Context, p peerclient.ParkPost) error {
 	h.parks = append(h.parks, p)
 	return nil
 }
@@ -229,7 +229,7 @@ func TestParkDenied(t *testing.T) {
 	if len(hub.parks) != 1 {
 		t.Fatalf("hub parks %+v", hub.parks)
 	}
-	if p := hub.parks[0]; p.Kind != peerclient.ParkStep || p.Reason != rec.Reason || p.Hash != rec.Hash || p.Step != rec.Step() || p.RequestID != "req-1" {
+	if p := hub.parks[0]; p.Kind != peerclient.ParkStep || p.Reason != rec.Reason || p.StepHash != strings.TrimPrefix(rec.Hash, "sha256:") || p.Step != rec.Step() || p.RequestID != "req-1" {
 		t.Fatalf("hub park %+v", p)
 	}
 	other, _ := json.Marshal(map[string]any{"tool_name": "Bash", "tool_input": map[string]string{"command": "rm -rf /pool"}, "reason": "deletes"})

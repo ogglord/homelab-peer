@@ -19,8 +19,8 @@ type Outbox struct{ dir string }
 
 // outboxEntry is one stored report: exactly one of Result and Park.
 type outboxEntry struct {
-	Result *ResultRequest `json:"result,omitempty"`
-	Park   *ParkRequest   `json:"park,omitempty"`
+	Result *ResultPost `json:"result,omitempty"`
+	Park   *ParkPost   `json:"park,omitempty"`
 }
 
 func (e outboxEntry) post(ctx context.Context, hub HubRunAPI) error {
@@ -39,7 +39,7 @@ func OpenOutbox(dir string) (*Outbox, error) {
 }
 
 // put stores e, replacing an earlier copy for the same attempt.
-func (o *Outbox) put(ref RunRef, e outboxEntry) (string, error) {
+func (o *Outbox) put(requestID string, attempt int64, e outboxEntry) (string, error) {
 	data, err := json.Marshal(e)
 	if err != nil {
 		return "", err
@@ -49,7 +49,7 @@ func (o *Outbox) put(ref RunRef, e outboxEntry) (string, error) {
 		return "", err
 	}
 	defer os.Remove(tmp)
-	name := o.path(ref)
+	name := o.path(requestID, attempt)
 	return name, os.Rename(tmp, name)
 }
 
@@ -74,17 +74,17 @@ func writeTemp(dir, pattern string, data []byte) (string, error) {
 
 // Post stores r, then tries to post it once; the stored copy stays when the
 // hub could not take it.
-func (o *Outbox) Post(ctx context.Context, hub HubRunAPI, r ResultRequest) error {
-	return o.store(ctx, hub, r.RunRef, outboxEntry{Result: &r})
+func (o *Outbox) Post(ctx context.Context, hub HubRunAPI, r ResultPost) error {
+	return o.store(ctx, hub, r.RequestID, r.Attempt, outboxEntry{Result: &r})
 }
 
 // PostPark stores p, then tries to report it once, like Post.
-func (o *Outbox) PostPark(ctx context.Context, hub HubRunAPI, p ParkRequest) error {
-	return o.store(ctx, hub, p.RunRef, outboxEntry{Park: &p})
+func (o *Outbox) PostPark(ctx context.Context, hub HubRunAPI, p ParkPost) error {
+	return o.store(ctx, hub, p.RequestID, p.Attempt, outboxEntry{Park: &p})
 }
 
-func (o *Outbox) store(ctx context.Context, hub HubRunAPI, ref RunRef, e outboxEntry) error {
-	name, err := o.put(ref, e)
+func (o *Outbox) store(ctx context.Context, hub HubRunAPI, requestID string, attempt int64, e outboxEntry) error {
+	name, err := o.put(requestID, attempt, e)
 	if err != nil {
 		return err
 	}
@@ -162,9 +162,9 @@ func (o *Outbox) send(ctx context.Context, hub HubRunAPI, name string, e outboxE
 	return err
 }
 
-func (o *Outbox) path(ref RunRef) string {
+func (o *Outbox) path(requestID string, attempt int64) string {
 	// Request ids are URL-safe; the attempt makes each run's report its own.
-	return filepath.Join(o.dir, filepath.Base(ref.RequestID)+"-"+strconv.Itoa(ref.Attempt)+".json")
+	return filepath.Join(o.dir, filepath.Base(requestID)+"-"+strconv.FormatInt(attempt, 10)+".json")
 }
 
 // requestOf is the request id in a report's file name (<id>-<attempt>.json).

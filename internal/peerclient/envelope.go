@@ -82,8 +82,7 @@ func (e Envelope) SystemPrompt() string {
 // OutputSchema is the --json-schema for a run's structured output.
 const OutputSchema = `{"type":"object","additionalProperties":false,"required":["outcome","summary"],"properties":{` +
 	`"outcome":{"type":"string","enum":["done","failed"]},` +
-	`"summary":{"type":"string","maxLength":2000},` +
-	`"actions":{"type":"array","items":{"type":"string"},"description":"actions completed"}}}`
+	`"summary":{"type":"string","maxLength":2000}}}`
 
 // Run outcomes the listener derives.
 const (
@@ -94,9 +93,8 @@ const (
 
 // StructuredOutput is a run's answer, per OutputSchema.
 type StructuredOutput struct {
-	Outcome string   `json:"outcome"`
-	Summary string   `json:"summary"`
-	Actions []string `json:"actions"`
+	Outcome string `json:"outcome"`
+	Summary string `json:"summary"`
 }
 
 // parseStructured reads the structured output from claude's

@@ -461,39 +461,15 @@ type runAPI struct{ c *Client }
 // the text it receives, and the hook parks no longer step (maxStepRunes).
 const maxSummaryRunes = 4096
 
-func (a runAPI) Park(ctx context.Context, r ParkRequest) error {
-	_, err := a.c.Park(ctx, ParkPost{
-		RequestID: r.RequestID, Attempt: int64(r.Attempt), Instance: r.Instance, RunToken: r.Token, Kind: r.Kind,
-		Tool: r.Tool, Step: r.Step, StepHash: strings.TrimPrefix(r.Hash, stepHashPrefix),
-		Reason: truncRunes(r.Reason, maxParkReason), SpentUSD: r.SpentUSD, UsedSeconds: r.UsedSeconds,
-		Grantable: r.Grantable && r.Kind != ParkLimit,
-	})
+func (a runAPI) Park(ctx context.Context, p ParkPost) error {
+	_, err := a.c.Park(ctx, p)
 	return err
 }
 
-// PostResult maps a derived outcome onto the hub's result: a failure's
-// reason code goes in reason, and its reason text (naming the session) leads
-// the summary. Completed actions have no field on the hub and are not sent.
-func (a runAPI) PostResult(ctx context.Context, r ResultRequest) error {
-	p := ResultPost{
-		RequestID: r.RequestID, Attempt: int64(r.Attempt), Instance: r.Instance, Outcome: r.Outcome,
-		Summary:  r.Summary,
-		SpentUSD: r.SpentUSD, UsedSeconds: r.UsedSeconds,
+func (a runAPI) PostResult(ctx context.Context, p ResultPost) error {
+	if p.Outcome != RunDone && p.Outcome != RunFailed {
+		return fmt.Errorf("a %s run has no result to post", p.Outcome)
 	}
-	switch r.Outcome {
-	case RunDone:
-	case RunFailed:
-		p.Reason = r.Code
-		if p.Reason == "" {
-			p.Reason = ReasonRunFailed
-		}
-		if r.Reason != "" {
-			p.Summary = strings.TrimSpace(r.Reason + "\n" + r.Summary)
-		}
-	default:
-		return fmt.Errorf("a %s run has no result to post", r.Outcome)
-	}
-	p.Summary = truncRunes(p.Summary, maxSummaryRunes)
 	_, err := a.c.PostResult(ctx, p)
 	return err
 }

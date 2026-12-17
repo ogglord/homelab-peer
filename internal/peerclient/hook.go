@@ -731,7 +731,11 @@ func recordAndReport(ctx context.Context, env func(string) string, hub HubRunAPI
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	ref, _ := RunRefFromEnv(env)
-	p := ParkRequest{RunRef: ref, Kind: ParkStep, Tool: rec.Tool, Step: rec.Step(), Hash: rec.Hash, Reason: rec.Reason, Grantable: rec.Grantable}
+	p := ParkPost{
+		RequestID: ref.RequestID, Attempt: int64(ref.Attempt), Instance: ref.Instance, RunToken: ref.Token,
+		Kind: ParkStep, Tool: rec.Tool, Step: rec.Step(), StepHash: strings.TrimPrefix(rec.Hash, stepHashPrefix),
+		Reason: truncRunes(rec.Reason, maxParkReason), Grantable: rec.Grantable,
+	}
 	if err := hub.Park(rctx, p); err != nil {
 		fmt.Fprintln(os.Stderr, "peer park: reporting to the hub:", err)
 	}
