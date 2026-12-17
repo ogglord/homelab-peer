@@ -754,17 +754,7 @@ func (s *Service) Requests(ctx context.Context, state RequestState, limit int) (
 // RequestsForHost lists recent requests, optionally filtered by state and/or
 // host (sender or target).
 func (s *Service) RequestsForHost(ctx context.Context, state RequestState, host string, limit int) ([]Request, error) {
-	n := clampLimit(limit)
-	switch {
-	case host != "" && state != "":
-		return s.st.RequestsInStateForHost(ctx, state, host, n)
-	case host != "":
-		return s.st.RecentRequestsForHost(ctx, host, n)
-	case state != "":
-		return s.st.RequestsInState(ctx, state, n)
-	default:
-		return s.st.RecentRequests(ctx, n)
-	}
+	return s.st.ListRequests(ctx, state, host, clampLimit(limit))
 }
 
 // ── transition plumbing ─────────────────────────────────────────────────

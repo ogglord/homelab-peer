@@ -460,11 +460,6 @@ func (d dbStore) RunningHosts(ctx context.Context) ([]string, error) {
 	return d.s.Queries().ListPeerHostsRunning(ctx)
 }
 
-func (d dbStore) RequestsInState(ctx context.Context, state RequestState, limit int) ([]Request, error) {
-	rows, err := d.s.Queries().ListPeerRequestsByState(ctx, store.ListPeerRequestsByStateParams{State: string(state), Limit: int64(limit)})
-	return requestsFrom(rows), err
-}
-
 // ── approvals ───────────────────────────────────────────────────────────
 
 func (d dbStore) UnnotifiedParked(ctx context.Context) ([]Request, error) {
@@ -618,21 +613,9 @@ func (d dbStore) SetApprover(ctx context.Context, a *Approver, now time.Time) ([
 	return parked, nil
 }
 
-func (d dbStore) RecentRequests(ctx context.Context, limit int) ([]Request, error) {
-	rows, err := d.s.Queries().ListRecentPeerRequests(ctx, int64(limit))
-	return requestsFrom(rows), err
-}
-
-func (d dbStore) RecentRequestsForHost(ctx context.Context, host string, limit int) ([]Request, error) {
-	rows, err := d.s.Queries().ListRecentPeerRequestsForHost(ctx, store.ListRecentPeerRequestsForHostParams{
-		Host: host, Limit: int64(limit),
-	})
-	return requestsFrom(rows), err
-}
-
-func (d dbStore) RequestsInStateForHost(ctx context.Context, state RequestState, host string, limit int) ([]Request, error) {
-	rows, err := d.s.Queries().ListPeerRequestsByStateForHost(ctx, store.ListPeerRequestsByStateForHostParams{
-		State: string(state), Host: host, Limit: int64(limit),
+func (d dbStore) ListRequests(ctx context.Context, state RequestState, host string, limit int) ([]Request, error) {
+	rows, err := d.s.Queries().ListPeerRequests(ctx, store.ListPeerRequestsParams{
+		State: optional(string(state)), Host: optional(host), Limit: int64(limit),
 	})
 	return requestsFrom(rows), err
 }

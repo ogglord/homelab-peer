@@ -174,9 +174,6 @@ SELECT * FROM peer_requests WHERE expires_at IS NOT NULL AND expires_at <= ? ORD
 -- name: ListPeerHostsRunning :many
 SELECT DISTINCT target FROM peer_requests WHERE state = 'running' ORDER BY target;
 
--- name: ListRecentPeerRequests :many
-SELECT * FROM peer_requests ORDER BY created_at DESC, id LIMIT ?;
-
 -- Terminal requests past retention that no request still names as parent
 -- (parent_id restricts). Run until it deletes nothing to clear a chain.
 -- name: PrunePeerRequests :execrows
@@ -227,15 +224,12 @@ SELECT * FROM peer_requests WHERE state = 'parked' AND notified_at IS NULL ORDER
 UPDATE peer_requests SET notified_at = sqlc.arg(now), prompt_id = sqlc.narg(prompt_id)
 WHERE id = sqlc.arg(id) AND state = 'parked' AND approval_cycles = sqlc.arg(round) AND notified_at IS NULL;
 
--- Requests in one state, newest first (operator view).
--- name: ListPeerRequestsByState :many
-SELECT * FROM peer_requests WHERE state = ? ORDER BY created_at DESC, id LIMIT ?;
-
--- name: ListRecentPeerRequestsForHost :many
-SELECT * FROM peer_requests WHERE sender = sqlc.arg(host) OR target = sqlc.arg(host) ORDER BY created_at DESC, id LIMIT sqlc.arg(limit);
-
--- name: ListPeerRequestsByStateForHost :many
-SELECT * FROM peer_requests WHERE state = sqlc.arg(state) AND (sender = sqlc.arg(host) OR target = sqlc.arg(host)) ORDER BY created_at DESC, id LIMIT sqlc.arg(limit);
+-- Requests, newest first, optionally filtered by state and/or host (sender or target).
+-- name: ListPeerRequests :many
+SELECT * FROM peer_requests
+WHERE (state = sqlc.narg(state) OR sqlc.narg(state) IS NULL)
+  AND (sender = sqlc.narg(host) OR target = sqlc.narg(host) OR sqlc.narg(host) IS NULL)
+ORDER BY created_at DESC, id LIMIT sqlc.arg(limit);
 
 -- name: GetMeta :one
 SELECT value FROM meta WHERE key = ?;
