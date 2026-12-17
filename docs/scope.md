@@ -67,11 +67,39 @@ and are not built twice.
 
 - **Cut phase 4** (live output streamed host to host).
 - **Files belong to thread messages**, not only to a request or a result.
-- **Home Assistant receives files.** First test whether the Hemma Agent
-  add-on's own Tailscale node (`tag:hemma-agent-ssh`, userspace) can carry
-  the data port: in userspace mode `tailscaled` passes incoming TCP to
-  `localhost` in the container, and its LocalAPI would give WhoIs. Not
-  tested. Use host networking (the plan's way a) only if that fails.
+- **Home Assistant receives files through the Hemma Agent add-on's own
+  Tailscale node, not host networking.** Tested 2026-12-17 (peer requests
+  `Ru_aRbEC3eGrBkvwyqP_yw` and `WhVJOUzEZlLgpNfkSD9deg`):
+  - The add-on runs `tailscaled --tun=userspace-networking
+    --statedir=/data/tailscale` (1.104.7) as root, node `hemma-agent`
+    (`100.94.35.9`, `tag:hemma-agent-ssh`). Its LocalAPI socket is the
+    default `/var/run/tailscale/tailscaled.sock`, mode `srw-rw-rw-`, and the
+    peer listener (root) can use it.
+  - A listener on `127.0.0.1:7791` in the container got a connection from
+    the MacBook to `100.94.35.9:7791`: the line arrived and the reply went
+    back. So in userspace mode, `tailscaled` passes incoming tailnet TCP to
+    `localhost`.
+  - The listener sees the caller as `127.0.0.1:<port>`, not as the tailnet
+    address. `whois` on that full `127.0.0.1:<port>`, while the connection
+    is open, names the real caller (`oscars-macbook-pro`). `whois` on the
+    bare `127.0.0.1` fails (`peer not found`). So the receiver must pass the
+    full remote `ip:port` to WhoIs, and do it before it closes. Then the
+    normal WhoIs and capability check works on the box. The plan's weaker
+    "no-WhoIs mode" is not needed.
+  - The data port binds `127.0.0.1` only, so the LAN never reaches it, and
+    the add-on needs no `host_network`, no `ports` and no `--port=0`.
+  - Still to do: today the node's packet filter lets in only the owner's
+    MacBook, iPhone and desktop, on every port. devbox and homelab cannot
+    see it, and neither can the box's own `tag:ha-agent` node. The grants
+    need `src` devbox and homelab (and macbook), `dst` `tag:hemma-agent-ssh`,
+    `tcp:7791`, with the `deliver` capability. The node is also the add-on's
+    SSH node, so the new grant must open only `tcp:7791`.
+  - Senders push to `100.94.35.9`, not to the box's `tag:ha-agent` address.
+    The hub must learn that data address from the box's listener (the hub
+    sees the box as `tag:ha-agent`), for example from a configured value in
+    `peer.json`.
+  - Not tested: the capability in `CapMap` (no grant gives it to this node
+    yet), and how the userspace path performs with 32 MiB.
 - **Whole-request approval becomes whole-thread approval.** The signed text
   covers the first message today; what a later message in a granted thread
   shows on the page, and whether its files enter the hash, needs deciding.
