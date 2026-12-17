@@ -131,6 +131,9 @@ func (s *Service) Sweep(ctx context.Context, now time.Time) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if s.afterDue != nil {
+		s.afterDue()
+	}
 	n := 0
 	for _, r := range due {
 		var spec FinishSpec

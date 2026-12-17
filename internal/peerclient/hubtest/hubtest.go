@@ -52,7 +52,7 @@ func (h *Hub) Restart() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cfg := peer.Config{Hostname: "homelab-hub", Heartbeat: time.Hour}
-	h.svc = peer.New(cfg, peer.NewDBStore(h.st), nil)
+	h.svc = peer.New(cfg, h.st, nil)
 }
 
 // Service is the current hub service.

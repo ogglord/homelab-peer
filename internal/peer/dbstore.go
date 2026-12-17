@@ -12,9 +12,6 @@ import (
 
 type dbStore struct{ s *store.Store }
 
-// NewDBStore backs a Store with the hub's SQLite database.
-func NewDBStore(s *store.Store) Store { return dbStore{s} }
-
 func (d dbStore) Hello(ctx context.Context, host, instance string, startedAt, now time.Time) (bool, error) {
 	n, err := d.s.Queries().PeerHello(ctx, store.PeerHelloParams{
 		Name: host, Instance: instance, InstanceStartedAt: startedAt.UnixMilli(), LastSeenAt: now.UnixMilli(),

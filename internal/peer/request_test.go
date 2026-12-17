@@ -466,31 +466,16 @@ func TestSweepExpiresOnlyDueRequests(t *testing.T) {
 	}
 }
 
-// dueHook runs its after func between the sweep's read and its
-// compare-and-sets.
-type dueHook struct {
-	Store
-	after func()
-}
-
-func (d dueHook) DueRequests(ctx context.Context, now time.Time) ([]Request, error) {
-	rs, err := d.Store.DueRequests(ctx, now)
-	d.after()
-	return rs, err
-}
-
 // A request that re-entered an expirable state with a fresh expiry after the
 // sweep read it (an approval of a parked request) is not expired on the
 // stale read: the compare-and-set names the due expiry.
 func TestSweepDoesNotExpireAMovedRequest(t *testing.T) {
 	t.Parallel()
-	var h *hub
 	clk := &clock{t: t0}
-	h = newHubWith(t, func(s Store) Store {
-		return dueHook{s, func() {
-			h.exec(t, `UPDATE peer_requests SET state = 'approved', expires_at = ? WHERE id = 'r1'`, clk.now().Add(QueueTTL).UnixMilli())
-		}}
-	})
+	h := newHub(t)
+	h.svc.afterDue = func() {
+		h.exec(t, `UPDATE peer_requests SET state = 'approved', expires_at = ? WHERE id = 'r1'`, clk.now().Add(QueueTTL).UnixMilli())
+	}
 	h.svc.now, h.svc.started = clk.now, t0
 	h.request(t, "r1", "homeassistant")
 	h.exec(t, `UPDATE peer_requests SET state = 'parked' WHERE id = 'r1'`)

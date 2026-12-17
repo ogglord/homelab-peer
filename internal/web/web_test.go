@@ -64,7 +64,7 @@ func newFixture(t *testing.T, auth Authenticator) *fixture {
 	}
 	t.Cleanup(func() { st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := peer.New(peer.Config{Hostname: "homelab-hub", Heartbeat: time.Hour, EnrolURL: origin + peer.ApproverPath}, peer.NewDBStore(st), log)
+	svc := peer.New(peer.Config{Hostname: "homelab-hub", Heartbeat: time.Hour, EnrolURL: origin + peer.ApproverPath}, st, log)
 	key, err := SessionKey(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)

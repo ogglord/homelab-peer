@@ -142,7 +142,7 @@ func serve(c *cli.Context) error {
 			}()
 		}
 	}
-	svc := peer.New(cfg, peer.NewDBStore(st), plog)
+	svc := peer.New(cfg, st, plog)
 	var decisions *approvals.Poller
 	if hc != nil {
 		// Parks prompt the enrolled phone through Hemma; its signed

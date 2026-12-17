@@ -26,7 +26,7 @@ func TestHelloLease(t *testing.T) {
 	}
 
 	// The hub restarts; the listener reconnects and reports the run.
-	h.svc = New(h.svc.cfg, h.svc.st, h.svc.log)
+	h.svc = New(h.svc.cfg, h.st, h.svc.log)
 	h.svc.now, h.svc.started = clk.now, clk.now()
 	clk.set(t0.Add(time.Hour))
 	if res := h.hello(t, haCaller, haInst, "r1"); len(res.Lost) != 0 || len(res.Cancel) != 0 {

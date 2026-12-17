@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ogglord/homelab-peer/internal/store"
 )
 
 // Kind is a message kind.
@@ -188,7 +190,7 @@ type Config struct {
 // Service is the hub.
 type Service struct {
 	cfg    Config
-	st     Store
+	st     dbStore
 	log    *slog.Logger
 	now    func() time.Time
 	broker *broker
@@ -211,13 +213,15 @@ type Service struct {
 	stateMu sync.Mutex
 	state   nodeState
 
-	// afterSubscribe runs between the live subscription and the replay read
-	// (tests only).
+	// afterSubscribe and afterDue are test hooks: afterSubscribe runs between
+	// the live subscription and the replay read; afterDue runs after Sweep
+	// reads due requests.
 	afterSubscribe func()
+	afterDue       func()
 }
 
 // New returns the hub. log may be nil.
-func New(cfg Config, st Store, log *slog.Logger) *Service {
+func New(cfg Config, st *store.Store, log *slog.Logger) *Service {
 	if log == nil {
 		log = slog.Default().With("component", "peer")
 	}
@@ -225,7 +229,7 @@ func New(cfg Config, st Store, log *slog.Logger) *Service {
 		cfg.Heartbeat = 20 * time.Second
 	}
 	s := &Service{
-		cfg: cfg, st: st, log: log, now: time.Now,
+		cfg: cfg, st: dbStore{st}, log: log, now: time.Now,
 		state:   nodeState{State: StateStarting},
 		waiters: map[string]chan struct{}{},
 	}

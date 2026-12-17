@@ -42,12 +42,6 @@ func (s *syncBuffer) Bytes() []byte {
 
 func newHub(t *testing.T) *hub {
 	t.Helper()
-	return newHubWith(t, nil)
-}
-
-// newHubWith is newHub with the Store wrapped by wrap (nil: unwrapped).
-func newHubWith(t *testing.T, wrap func(Store) Store) *hub {
-	t.Helper()
 	p := filepath.Join(t.TempDir(), "peer.db")
 	st, err := store.Open(context.Background(), p)
 	if err != nil {
@@ -56,11 +50,7 @@ func newHubWith(t *testing.T, wrap func(Store) Store) *hub {
 	t.Cleanup(func() { st.Close() })
 	logs := &syncBuffer{}
 	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	ps := NewDBStore(st)
-	if wrap != nil {
-		ps = wrap(ps)
-	}
-	svc := New(Config{Hostname: "homelab-hub", Heartbeat: time.Hour, EnrolURL: "https://peer.example" + ApproverPath}, ps, log)
+	svc := New(Config{Hostname: "homelab-hub", Heartbeat: time.Hour, EnrolURL: "https://peer.example" + ApproverPath}, st, log)
 	return &hub{svc: svc, st: st, dbPath: p, logs: logs}
 }
 
