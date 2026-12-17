@@ -65,7 +65,9 @@ type Listener struct {
 	UpgradeCheckEvery time.Duration
 	// Version is sent in every hello: the commit this binary was built from.
 	Version string
-	Log     *slog.Logger
+	// Description is sent in every hello: a short line on what this host is for.
+	Description string
+	Log         *slog.Logger
 
 	MinBackoff, MaxBackoff, IdleTimeout time.Duration
 }
@@ -195,7 +197,7 @@ type session struct {
 
 func (s *session) run(ctx context.Context, opened func()) error {
 	l := s.l
-	hello := Hello{Instance: l.Instance, StartedAt: l.StartedAt, Version: l.Version}
+	hello := Hello{Instance: l.Instance, StartedAt: l.StartedAt, Version: l.Version, Description: l.Description}
 	if s.runs != nil {
 		// Reports first: the hub judges the lease on this hello, and a
 		// report it takes now needs no lease.

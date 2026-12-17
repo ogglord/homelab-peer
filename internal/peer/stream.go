@@ -34,6 +34,8 @@ type hostStreams struct {
 	gateUnverified bool
 	// version is the build commit the current instance's hello reported.
 	version string
+	// description is the short line the current instance's hello reported.
+	description string
 }
 
 type sub struct {
@@ -57,7 +59,7 @@ func newBroker(now func() time.Time) *broker {
 // already is, closing every stream of another instance, and records whether
 // it reported its gate unverified. It returns false when the instance is
 // older than the current one.
-func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified bool, version string) bool {
+func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified bool, version, description string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.hosts[host]
@@ -67,7 +69,7 @@ func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnv
 	} else if startedAt.Before(h.startedAt) {
 		return false
 	}
-	h.instance, h.startedAt, h.contact, h.gateUnverified, h.version = instance, startedAt, b.now(), gateUnverified, version
+	h.instance, h.startedAt, h.contact, h.gateUnverified, h.version, h.description = instance, startedAt, b.now(), gateUnverified, version, description
 	for s := range h.subs {
 		if s.instance != instance {
 			b.closeLocked(h, s, ErrSuperseded)
@@ -141,6 +143,16 @@ func (b *broker) hostInfo(host string) (gateUnverified bool, version string) {
 		return h.gateUnverified, h.version
 	}
 	return false, ""
+}
+
+// hostSnapshot is the live in-memory state of host's listener.
+func (b *broker) hostSnapshot(host string) (up bool, contact time.Time, gateUnverified bool, version, description string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h := b.hosts[host]; h != nil {
+		return len(h.subs) > 0, h.contact, h.gateUnverified, h.version, h.description
+	}
+	return false, time.Time{}, false, "", ""
 }
 
 func (b *broker) connected(host string) bool {

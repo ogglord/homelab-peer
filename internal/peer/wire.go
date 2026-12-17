@@ -14,6 +14,7 @@ type helloBody struct {
 	Runs           []string  `json:"runs,omitempty"`
 	GateUnverified bool      `json:"gate_unverified,omitempty"`
 	Version        string    `json:"version,omitempty"`
+	Description    string    `json:"description,omitempty"`
 }
 
 type identityJSON struct {
@@ -165,6 +166,23 @@ type requestFrameJSON struct {
 type activityJSON struct {
 	Requests []requestJSON `json:"requests"`
 	Messages []messageJSON `json:"messages"`
+}
+
+type requestDetailJSON struct {
+	Request  requestJSON   `json:"request"`
+	Messages []messageJSON `json:"messages"`
+}
+
+// PeerHostJSON is a peer host as GET /peer/hosts reports it.
+type PeerHostJSON struct {
+	Name         string    `json:"name"`
+	Up           bool      `json:"up"`
+	Busy         bool      `json:"busy"`
+	LastSeenAt   time.Time `json:"last_seen_at"`
+	Version      string    `json:"version,omitempty"`
+	VersionState string    `json:"version_state,omitempty"`
+	Gate         string    `json:"gate"`
+	Description  string    `json:"description,omitempty"`
 }
 
 // HostJSON is a peer host as the operator sees it.

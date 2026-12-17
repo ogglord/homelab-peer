@@ -26,6 +26,9 @@ type Store interface {
 	Replay(ctx context.Context, target string, after int64, limit int) ([]Message, error)
 	Inbox(ctx context.Context, target string, limit int) ([]Message, error)
 	MarkRead(ctx context.Context, seq int64) error
+	MarkRequestResultRead(ctx context.Context, requestID, target string) error
+	RequestMessages(ctx context.Context, requestID string) ([]Message, error)
+	RequestMessagesAfter(ctx context.Context, requestID string, after int64) ([]Message, error)
 
 	RecentMessages(ctx context.Context, limit int) ([]Message, error)
 	RecentOutcomes(ctx context.Context, limit int) ([]Outcome, error)
@@ -73,6 +76,8 @@ type Store interface {
 	RunningHosts(ctx context.Context) ([]string, error)
 	RecentRequests(ctx context.Context, limit int) ([]Request, error)
 	RequestsInState(ctx context.Context, state RequestState, limit int) ([]Request, error)
+	RecentRequestsForHost(ctx context.Context, host string, limit int) ([]Request, error)
+	RequestsInStateForHost(ctx context.Context, state RequestState, host string, limit int) ([]Request, error)
 
 	// DecideRequest applies a decision in one transaction: approve is the
 	// parked -> approved compare-and-set on the round and fingerprint (a

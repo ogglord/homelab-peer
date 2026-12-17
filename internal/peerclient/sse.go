@@ -153,3 +153,63 @@ func (c *Client) Stream(ctx context.Context, instance string, after int64, idle 
 	}
 	return err
 }
+
+// WatchRequest opens the SSE stream of state changes and linked messages for
+// request id after cursor seq, until the request reaches a terminal state,
+// onState/onMessage returns an error, or ctx ends.
+func (c *Client) WatchRequest(ctx context.Context, id string, after int64, markRead bool, idle time.Duration, onState func(Request) error, onMessage func(Message) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	q := url.Values{"after": {strconv.FormatInt(after, 10)}}
+	if markRead {
+		q.Set("mark_read", "1")
+	}
+	resp, err := c.send(ctx, http.MethodGet, "/peer/requests/"+url.PathEscape(id)+"/events?"+q.Encode(), nil, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return readProblem(resp)
+	}
+	if idle <= 0 {
+		idle = DefaultIdleTimeout
+	}
+	errIdle := fmt.Errorf("no data from the hub for %s", idle)
+	watchdog := time.AfterFunc(idle, func() { cancel(errIdle) })
+	defer watchdog.Stop()
+
+	err = readFrames(resp.Body, func() { watchdog.Reset(idle) }, func(f frame) error {
+		switch f.event {
+		case "state":
+			if onState == nil {
+				return nil
+			}
+			var r Request
+			if err := json.Unmarshal([]byte(f.data), &r); err != nil {
+				return fmt.Errorf("undecodable state frame: %w", err)
+			}
+			return onState(r)
+		case "message":
+			if onMessage == nil {
+				return nil
+			}
+			var m Message
+			if err := json.Unmarshal([]byte(f.data), &m); err != nil {
+				return fmt.Errorf("undecodable message frame: %w", err)
+			}
+			return onMessage(m)
+		case "error":
+			var e struct {
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal([]byte(f.data), &e)
+			return &StreamError{Message: e.Message}
+		}
+		return nil
+	})
+	if cause := context.Cause(ctx); cause == errIdle {
+		return &UnreachableError{Hub: c.base, Err: errIdle}
+	}
+	return err
+}

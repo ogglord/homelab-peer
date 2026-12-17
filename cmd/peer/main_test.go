@@ -35,6 +35,15 @@ func (r result) json(t *testing.T, s string) map[string]any {
 	return v
 }
 
+func (r result) lastJSON(t *testing.T, s string) map[string]any {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) == 0 || lines[len(lines)-1] == "" {
+		t.Fatalf("empty JSON lines: %q", s)
+	}
+	return r.json(t, lines[len(lines)-1])
+}
+
 // cliMu serialises in-process CLI runs: urfave/cli writes its shared
 // help and version flags on every run, a data race between parallel tests.
 var cliMu sync.Mutex
@@ -304,5 +313,163 @@ func TestSendRequestWarnsOnEmptyBackticks(t *testing.T) {
 	}
 	if strings.Contains(r.stderr, "warning:") {
 		t.Fatalf("unexpected warning on code fence: %q", r.stderr)
+	}
+}
+
+func TestWaitLiveProgressReturnOnParkAndMarksResultRead(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	ha, lab := h.Serve(haCaller), h.Serve(homelabCaller)
+	haCl, err := peerclient.New(ha.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := haCl.Hello(context.Background(), peerclient.Hello{Instance: "ha-1", StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send request and drive it through claim -> status -> park -> wait --return-on-park.
+	h.Request(homelabCaller, "req-live", "homeassistant", "check sensors")
+	claim, err := haCl.Claim(context.Background(), "req-live", 0, "ha-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Send a linked progress note.
+	haCl.RunToken = claim.RunToken
+	if _, err := haCl.Send(context.Background(), peerclient.Send{
+		ID: "st-prog-1", Kind: peerclient.KindStatus, Target: "homelab", Phase: "progress",
+		RequestID: "req-live", Body: "reading sensors",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	haCl.RunToken = ""
+
+	// Park the request and verify --return-on-park exits 2 immediately.
+	if _, err := haCl.Park(context.Background(), peerclient.ParkPost{
+		RequestID: "req-live", Attempt: claim.Request.Attempt, Instance: "ha-1", RunToken: claim.RunToken,
+		Tool: "Bash", Step: "Bash(rm /tmp/x)", Reason: "dangerous",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := peerCmd("", "--hub", lab.URL(), "wait", "--return-on-park", "--timeout", "5s", "req-live")
+	if r.code != exitParked {
+		t.Fatalf("wait --return-on-park exit = %d, want %d: %+v", r.code, exitParked, r)
+	}
+	if !strings.Contains(r.out, "[progress] homeassistant: reading sensors") || !strings.Contains(r.out, "blocked on: Bash(rm /tmp/x)") {
+		t.Fatalf("wait output missing progress or blocked step: %q", r.out)
+	}
+
+	// JSON lines mode with --return-on-park.
+	rj := peerCmd("", "--json", "--hub", lab.URL(), "wait", "--return-on-park", "--timeout", "5s", "req-live")
+	if rj.code != exitParked {
+		t.Fatalf("wait --json --return-on-park exit = %d, want %d: %+v", rj.code, exitParked, rj)
+	}
+	lines := strings.Split(strings.TrimSpace(rj.out), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected JSON lines (message + parked result), got %d: %q", len(lines), rj.out)
+	}
+	last := rj.json(t, lines[len(lines)-1])
+	if last["parked"] != true || last["success"] != false {
+		t.Fatalf("last JSON line = %v", last)
+	}
+
+	// Now test a request that completes and verify `peer wait` marks its result read.
+	h.Request(homelabCaller, "req-done", "homeassistant", "say hi")
+	claim2, err := haCl.Claim(context.Background(), "req-done", 0, "ha-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := haCl.PostResult(context.Background(), peerclient.ResultPost{
+		RequestID: "req-done", Attempt: claim2.Request.Attempt, Instance: "ha-1",
+		Outcome: peerclient.StateDone, Summary: "hello from ha",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Before wait: result message is unread in homelab's inbox.
+	ibBefore := peerCmd("", "--json", "--hub", lab.URL(), "inbox")
+	if !strings.Contains(ibBefore.out, "req-done") {
+		t.Fatalf("expected unread result for req-done in inbox before wait: %s", ibBefore.out)
+	}
+	// Wait finishes and marks the result read.
+	wd := peerCmd("", "--hub", lab.URL(), "wait", "--timeout", "5s", "req-done")
+	if wd.code != 0 || !strings.Contains(wd.out, "hello from ha") {
+		t.Fatalf("wait done: %+v", wd)
+	}
+	ibAfter := peerCmd("", "--json", "--hub", lab.URL(), "inbox")
+	if strings.Contains(ibAfter.out, "req-done") {
+		t.Fatalf("result for req-done still unread in inbox after wait: %s", ibAfter.out)
+	}
+}
+
+func TestStatusShowListAndHosts(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	ha, lab := h.Serve(haCaller), h.Serve(homelabCaller)
+	haCl, err := peerclient.New(ha.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := haCl.Hello(context.Background(), peerclient.Hello{
+		Instance: "ha-1", StartedAt: time.Now(), Version: "abc1234", Description: "Home Assistant box",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two requests: one homelab->homeassistant with multiline summary, one homelab->other.
+	h.Request(homelabCaller, "req-s1", "homeassistant", "line 1\nline 2 prompt")
+	h.Request(homelabCaller, "req-s2", "otherhost", "other prompt")
+	claim, err := haCl.Claim(context.Background(), "req-s1", 0, "ha-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// While ha is running req-s1, peer hosts shows homeassistant busy and its description.
+	rh := peerCmd("", "--hub", lab.URL(), "hosts")
+	if rh.code != 0 {
+		t.Fatalf("hosts: %+v", rh)
+	}
+	if !strings.Contains(rh.out, "homeassistant") || !strings.Contains(rh.out, "busy") || !strings.Contains(rh.out, "Home Assistant box") {
+		t.Fatalf("hosts output = %q", rh.out)
+	}
+
+	// Finish req-s1 with a multi-line summary.
+	if _, err := haCl.PostResult(context.Background(), peerclient.ResultPost{
+		RequestID: "req-s1", Attempt: claim.Request.Attempt, Instance: "ha-1",
+		Outcome: peerclient.StateDone, Summary: "first summary line\nsecond summary line\nthird line",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// peer status <id>
+	rs := peerCmd("", "--hub", lab.URL(), "status", "req-s1")
+	if rs.code != 0 {
+		t.Fatalf("status: %+v", rs)
+	}
+	for _, want := range []string{"state:           done", "attempts:        1", "approval rounds: 0", "first summary line"} {
+		if !strings.Contains(rs.out, want) {
+			t.Fatalf("status missing %q:\n%s", want, rs.out)
+		}
+	}
+
+	// peer show <id>
+	rshow := peerCmd("", "--hub", lab.URL(), "show", "req-s1")
+	if rshow.code != 0 {
+		t.Fatalf("show: %+v", rshow)
+	}
+	for _, want := range []string{"line 1\nline 2 prompt", "first summary line\nsecond summary line", "Timeline:", "created by homelab"} {
+		if !strings.Contains(rshow.out, want) {
+			t.Fatalf("show missing %q:\n%s", want, rshow.out)
+		}
+	}
+
+	// peer list: one line per request, --host filters, no multi-line dump.
+	rl := peerCmd("", "--hub", lab.URL(), "list", "--host", "homeassistant")
+	if rl.code != 0 {
+		t.Fatalf("list --host: %+v", rl)
+	}
+	listLines := strings.Split(strings.TrimSpace(rl.out), "\n")
+	if len(listLines) != 1 || !strings.Contains(listLines[0], "req-s1") || strings.Contains(rl.out, "req-s2") {
+		t.Fatalf("list --host homeassistant = %q, want 1 line for req-s1", rl.out)
 	}
 }

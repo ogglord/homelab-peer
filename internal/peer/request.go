@@ -568,13 +568,113 @@ func (s *Service) readRequest(ctx context.Context, c Caller, id string) (Request
 	return r, nil
 }
 
+// RequestDetail returns request id and all messages linked to it (status notes
+// and result), in sequence order. Only its sender or target may read it.
+func (s *Service) RequestDetail(ctx context.Context, c Caller, id string) (Request, []Message, error) {
+	r, err := s.readRequest(ctx, c, id)
+	if err != nil {
+		return Request{}, nil, err
+	}
+	msgs, err := s.st.RequestMessages(ctx, id)
+	if err != nil {
+		return Request{}, nil, err
+	}
+	return r, msgs, nil
+}
+
+// MarkResultRead marks any unread result message for request id addressed to
+// c's host as read.
+func (s *Service) MarkResultRead(ctx context.Context, c Caller, id string) error {
+	return s.st.MarkRequestResultRead(ctx, id, c.Host)
+}
+
+type requestStateKey struct {
+	state          RequestState
+	attempt        int64
+	approvalCycles int64
+	step           string
+	parkKind       ParkKind
+	parkReason     string
+	reason         FailReason
+	summary        string
+}
+
+func stateKey(r Request) requestStateKey {
+	return requestStateKey{
+		state: r.State, attempt: r.Attempt, approvalCycles: r.ApprovalCycles,
+		step: r.Step, parkKind: r.ParkKind, parkReason: r.ParkReason,
+		reason: r.Reason, summary: r.Summary,
+	}
+}
+
+// WatchRequest streams state changes and linked messages (after cursor seq)
+// for request id until it reaches a terminal state or ctx ends. Callers
+// should check readRequest first if they need an upfront error before headers.
+func (s *Service) WatchRequest(ctx context.Context, c Caller, id string, after int64, markRead bool, onState func(Request) error, onMsg func(Message) error) error {
+	lastSeq := after
+	var lastKey requestStateKey
+	emittedState := false
+	for {
+		ch := s.watch(id)
+		r, err := s.readRequest(ctx, c, id)
+		if err != nil {
+			return err
+		}
+		msgs, err := s.st.RequestMessagesAfter(ctx, id, lastSeq)
+		if err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			if err := onMsg(m); err != nil {
+				return err
+			}
+			lastSeq = m.Seq
+		}
+		k := stateKey(r)
+		if !emittedState || k != lastKey {
+			if err := onState(r); err != nil {
+				return err
+			}
+			lastKey = k
+			emittedState = true
+		}
+		if r.State.Terminal() {
+			if markRead && r.Sender == c.Host {
+				// Use WithoutCancel: the client may close the stream as soon as
+				// it reads the terminal frame above.
+				_ = s.st.MarkRequestResultRead(context.WithoutCancel(ctx), id, c.Host)
+			}
+			s.changed(id)
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
 // Requests lists recent requests, newest first (operator view); with state,
 // only the requests in that state.
 func (s *Service) Requests(ctx context.Context, state RequestState, limit int) ([]Request, error) {
-	if state != "" {
-		return s.st.RequestsInState(ctx, state, clampLimit(limit))
+	return s.RequestsForHost(ctx, state, "", limit)
+}
+
+// RequestsForHost lists recent requests, optionally filtered by state and/or
+// host (sender or target).
+func (s *Service) RequestsForHost(ctx context.Context, state RequestState, host string, limit int) ([]Request, error) {
+	n := clampLimit(limit)
+	switch {
+	case host != "" && state != "":
+		return s.st.RequestsInStateForHost(ctx, state, host, n)
+	case host != "":
+		return s.st.RecentRequestsForHost(ctx, host, n)
+	case state != "":
+		return s.st.RequestsInState(ctx, state, n)
+	default:
+		return s.st.RecentRequests(ctx, n)
 	}
-	return s.st.RecentRequests(ctx, clampLimit(limit))
 }
 
 // ── transition plumbing ─────────────────────────────────────────────────

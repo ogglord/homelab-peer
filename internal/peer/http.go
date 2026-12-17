@@ -144,12 +144,14 @@ func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 		"POST /peer/send":                  svc.httpSend,
 		"POST /peer/ack":                   svc.httpAck,
 		"GET /peer/list":                   svc.httpList,
+		"GET /peer/hosts":                  svc.httpHosts,
 		"GET /peer/inbox":                  svc.httpInbox,
 		"GET /peer/messages/{sender}/{id}": svc.httpRead,
 		"POST /peer/claim":                 svc.httpClaim,
 		"POST /peer/park":                  svc.httpPark,
 		"POST /peer/result":                svc.httpResult,
 		"GET /peer/requests/{id}":          svc.httpWait,
+		"GET /peer/requests/{id}/detail":   svc.httpRequestDetail,
 	}
 	mux := http.NewServeMux()
 	for pattern, op := range ops {
@@ -161,6 +163,7 @@ func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 		})
 	}
 	mux.HandleFunc("GET "+apiBase+"/peer/stream", svc.httpStream)
+	mux.HandleFunc("GET "+apiBase+"/peer/requests/{id}/events", svc.httpRequestEvents)
 	mux.Handle("/", httpx.NotFoundHandler)
 	return httpx.Middleware(log)(identify(id, log, mux))
 }
@@ -191,6 +194,7 @@ func (s *Service) httpHello(r *http.Request, c Caller) (any, error) {
 	}
 	res, err := s.Hello(r.Context(), c, HelloIn{
 		Instance: b.Instance, StartedAt: b.StartedAt, Runs: b.Runs, GateUnverified: b.GateUnverified, Version: b.Version,
+		Description: b.Description,
 	})
 	if err != nil {
 		return nil, err
@@ -241,7 +245,8 @@ func (s *Service) httpList(r *http.Request, _ Caller) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	rs, err := s.Requests(r.Context(), state, int(limit))
+	host := r.URL.Query().Get("host")
+	rs, err := s.RequestsForHost(r.Context(), state, host, int(limit))
 	if err != nil {
 		return nil, err
 	}
@@ -250,6 +255,22 @@ func (s *Service) httpList(r *http.Request, _ Caller) (any, error) {
 		return nil, err
 	}
 	return activityJSON{Requests: requestsOut(rs), Messages: messagesOut(ms)}, nil
+}
+
+// httpHosts is the read-only host roster for any identified caller.
+func (s *Service) httpHosts(r *http.Request, _ Caller) (any, error) {
+	hs, err := s.PeerHosts(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PeerHostJSON, 0, len(hs))
+	for _, h := range hs {
+		out = append(out, PeerHostJSON{
+			Name: h.Name, Up: h.Up, Busy: h.Busy, LastSeenAt: h.LastSeenAt,
+			Version: h.Version, VersionState: h.VersionState, Gate: h.Gate, Description: h.Description,
+		})
+	}
+	return out, nil
 }
 
 func (s *Service) httpInbox(r *http.Request, c Caller) (any, error) {
@@ -322,7 +343,43 @@ func (s *Service) httpWait(r *http.Request, c Caller) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.URL.Query().Get("mark_read") == "1" && req.State.Terminal() && req.Sender == c.Host {
+		_ = s.MarkResultRead(r.Context(), c, req.ID)
+	}
 	return requestOut(req), nil
+}
+
+func (s *Service) httpRequestDetail(r *http.Request, c Caller) (any, error) {
+	req, msgs, err := s.RequestDetail(r.Context(), c, r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	return requestDetailJSON{Request: requestOut(req), Messages: messagesOut(msgs)}, nil
+}
+
+// httpRequestEvents streams state changes and linked messages for one request (SSE).
+func (s *Service) httpRequestEvents(w http.ResponseWriter, r *http.Request) {
+	c, _ := callerFrom(r.Context())
+	id := r.PathValue("id")
+	after, err := queryInt(r, "after", 0)
+	if err != nil {
+		httpx.ResponseError(w, r, err)
+		return
+	}
+	if after < 0 {
+		httpx.ResponseError(w, r, httpx.BadRequest("bad_request", "query parameter after must not be negative"))
+		return
+	}
+	if _, err := s.readRequest(r.Context(), c, id); err != nil {
+		httpx.ResponseError(w, r, problem(err))
+		return
+	}
+	markRead := r.URL.Query().Get("mark_read") == "1"
+	_ = httpx.Stream{Ctx: r.Context(), Heartbeat: s.Heartbeat(), Run: func(ctx context.Context, emit func(string, any) error) error {
+		return s.WatchRequest(ctx, c, id, after, markRead,
+			func(rq Request) error { return emit("state", requestOut(rq)) },
+			func(m Message) error { return emit("message", messageOut(m)) })
+	}}.Serve(w)
 }
 
 // httpStream pushes the caller's status, results and requests (SSE).

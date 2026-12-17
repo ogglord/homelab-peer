@@ -107,6 +107,24 @@ func (d dbStore) MarkRead(ctx context.Context, seq int64) error {
 	return d.s.Queries().MarkPeerMessageRead(ctx, seq)
 }
 
+func (d dbStore) MarkRequestResultRead(ctx context.Context, requestID, target string) error {
+	return d.s.Queries().MarkPeerRequestResultRead(ctx, store.MarkPeerRequestResultReadParams{
+		RequestID: &requestID, Target: target,
+	})
+}
+
+func (d dbStore) RequestMessages(ctx context.Context, requestID string) ([]Message, error) {
+	rows, err := d.s.Queries().ListPeerMessagesForRequest(ctx, &requestID)
+	return messagesFrom(rows), err
+}
+
+func (d dbStore) RequestMessagesAfter(ctx context.Context, requestID string, after int64) ([]Message, error) {
+	rows, err := d.s.Queries().ListPeerMessagesForRequestAfter(ctx, store.ListPeerMessagesForRequestAfterParams{
+		RequestID: &requestID, After: after,
+	})
+	return messagesFrom(rows), err
+}
+
 // ── requests ────────────────────────────────────────────────────────────
 
 func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Request, error) {
@@ -586,6 +604,20 @@ func (d dbStore) SetApprover(ctx context.Context, a *Approver, now time.Time) ([
 
 func (d dbStore) RecentRequests(ctx context.Context, limit int) ([]Request, error) {
 	rows, err := d.s.Queries().ListRecentPeerRequests(ctx, int64(limit))
+	return requestsFrom(rows), err
+}
+
+func (d dbStore) RecentRequestsForHost(ctx context.Context, host string, limit int) ([]Request, error) {
+	rows, err := d.s.Queries().ListRecentPeerRequestsForHost(ctx, store.ListRecentPeerRequestsForHostParams{
+		Host: host, Limit: int64(limit),
+	})
+	return requestsFrom(rows), err
+}
+
+func (d dbStore) RequestsInStateForHost(ctx context.Context, state RequestState, host string, limit int) ([]Request, error) {
+	rows, err := d.s.Queries().ListPeerRequestsByStateForHost(ctx, store.ListPeerRequestsByStateForHostParams{
+		State: string(state), Host: host, Limit: int64(limit),
+	})
 	return requestsFrom(rows), err
 }
 

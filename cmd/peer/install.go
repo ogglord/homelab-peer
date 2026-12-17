@@ -63,6 +63,7 @@ func installCommand(e env) *cli.Command {
 			&cli.StringSliceFlag{Name: "deny", Usage: "tool rule a run may never use (repeatable)"},
 			&cli.StringFlag{Name: "policy-file", Usage: "auto-mode policy file for runs (default: ~/.config/peer/policy.json, written from `peer policy default` when missing)"},
 			&cli.StringFlag{Name: "model", Usage: "model for runs"},
+			&cli.StringFlag{Name: "description", Usage: "short line describing what this host is for (shown in `peer hosts`)"},
 			&cli.StringFlag{Name: "path", Usage: "PATH for the listener and its runs (default: this command's PATH)"},
 			&cli.BoolFlag{Name: "no-skill", Usage: "do not link ~/.claude/skills/peer"},
 			&cli.BoolFlag{Name: "dry-run", Usage: "print the unit or agent instead of installing it"},
@@ -121,6 +122,9 @@ func (e env) serviceInstall(c *cli.Context) error {
 	}
 	if v := c.String("model"); v != "" {
 		s.Listen = append(s.Listen, "--model", v)
+	}
+	if v := c.String("description"); v != "" {
+		s.Listen = append(s.Listen, "--description", v)
 	}
 	for _, r := range c.StringSlice("allow") {
 		s.Listen = append(s.Listen, "--allow", r)

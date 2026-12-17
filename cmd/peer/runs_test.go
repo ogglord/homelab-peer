@@ -202,13 +202,13 @@ func TestRunRequestEndsDone(t *testing.T) {
 	if r.code != 0 {
 		t.Fatalf("send request --wait: %+v\nlistener log:\n%s", r, h.logs.String())
 	}
-	got := r.json(t, r.out)
+	got := r.lastJSON(t, r.out)
 	req := got["request"].(map[string]any)
 	if got["success"] != true || req["state"] != "done" || req["summary"] != "listed 3 add-ons" || req["text"] != "list your add-ons" {
 		t.Fatalf("outcome %v", got)
 	}
 
-	if w := peerCmd("", "--json", "--hub", h.lab.URL(), "wait", "--timeout", "1s", "req-f1"); w.code != 0 || w.json(t, w.out)["request"].(map[string]any)["state"] != "done" {
+	if w := peerCmd("", "--json", "--hub", h.lab.URL(), "wait", "--timeout", "1s", "req-f1"); w.code != 0 || w.lastJSON(t, w.out)["request"].(map[string]any)["state"] != "done" {
 		t.Fatalf("wait: %+v", w)
 	}
 

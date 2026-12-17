@@ -27,6 +27,7 @@ type HelloIn struct {
 	Runs           []string
 	GateUnverified bool
 	Version        string // the listener's build commit; "" from older clients
+	Description    string // short line on what this host is for; "" when unset
 }
 
 // Hello registers c's listener instance. The newest start wins: an instance
@@ -56,7 +57,7 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 	if err != nil {
 		return HelloResult{}, err
 	}
-	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.Version) {
+	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.Version, bounded(in.Description, 200)) {
 		return HelloResult{}, ErrSuperseded
 	}
 

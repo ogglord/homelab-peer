@@ -18,11 +18,14 @@ this host's listener runs is fine.
 
 | Need | Command |
 | --- | --- |
+| See which hosts are up, busy, and what they do | `peer hosts` |
 | Another host's agent does something | `peer send request --target <host> --wait - <<'EOF'` … `EOF` |
 | Tell a host where something stands | `peer send status --target <host> --phase info\|started\|progress\|blocked\|done\|failed "<text>"` |
-| Check on a request | `peer wait --timeout 1m <id>` |
+| Follow a request live (exits 2 on park with `--return-on-park`) | `peer wait [--return-on-park] --timeout 5m <id>` |
+| Inspect a request's recorded status | `peer status <id>` |
+| Inspect a request's full prompt, result and timeline | `peer show <id>` |
 | What other hosts sent here | `peer inbox`, then `peer result <sender> <id>` |
-| Recent requests and messages everywhere | `peer list [--state parked]` |
+| Recent requests (one line per request) | `peer list [--host <host>] [--state parked] [--limit 20]` |
 
 Requests sent to this host are run by its listener, not this session.
 
@@ -44,9 +47,13 @@ Requests sent to this host are run by its listener, not this session.
   It needs no approval. Never ask it to restart or update its own add-on
   (`ha_agent`): that kills the run, and the owner does it in HA.
 - `--wait` is a boolean flag (default timeout 10m; change it with `--timeout`,
-  never `--wait 8m`). It exits 0 only on `done`. A timeout leaves the request
-  running: `peer wait <id>` again, don't resend. `--id` is only for retrying
-  after a lost answer; an id never runs twice. Status notes arrive in `peer inbox`.
+  never `--wait 8m`). It streams state changes and linked progress notes as
+  they happen (JSON lines with `--json`), marks the request's result message
+  read, and exits 0 only on `done`. Pass `--return-on-park` to exit 2 as soon
+  as the request parks for approval so you can tell the user to check their
+  phone. A timeout leaves the request running: `peer wait <id>` again, don't
+  resend. `--id` is only for retrying after a lost answer; an id never runs
+  twice. Status notes arrive in `peer inbox`.
 
 | Outcome | Do |
 | --- | --- |

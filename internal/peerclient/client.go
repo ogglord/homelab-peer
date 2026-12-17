@@ -35,6 +35,8 @@ type Hello struct {
 	GateUnverified bool `json:"gate_unverified,omitempty"`
 	// Version is the peer binary's build commit; the hub shows it per host.
 	Version string `json:"version,omitempty"`
+	// Description is a short line on what this host is for.
+	Description string `json:"description,omitempty"`
 }
 
 // Identity is PeerIdentity: the caller as the hub sees it.
@@ -230,29 +232,34 @@ func (c *Client) SendRequest(ctx context.Context, id, target, text string) (Send
 }
 
 type Request struct {
-	ID             string     `json:"id"`
-	Sender         string     `json:"sender"`
-	Target         string     `json:"target"`
-	Text           string     `json:"text"`
-	State          string     `json:"state"`
-	Attempt        int64      `json:"attempt"`
-	Instance       *string    `json:"instance"`
-	ApprovalCycles int64      `json:"approval_cycles"`
-	Tool           *string    `json:"tool"`
-	Step           *string    `json:"step"`
-	StepHash       *string    `json:"step_hash"`
-	Reason         *string    `json:"reason"`
-	Summary        *string    `json:"summary"`
-	ParentID       *string    `json:"parent_id"`
-	ParkKind       *string    `json:"park_kind"`
-	ParkReason     *string    `json:"park_reason"`
-	SpentUSD       float64    `json:"spent_usd"`
-	UsedSeconds    int64      `json:"used_seconds"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	DeliveredAt    *time.Time `json:"delivered_at"`
-	ClaimedAt      *time.Time `json:"claimed_at"`
-	ExpiresAt      *time.Time `json:"expires_at"`
+	ID               string     `json:"id"`
+	Sender           string     `json:"sender"`
+	Target           string     `json:"target"`
+	Text             string     `json:"text"`
+	State            string     `json:"state"`
+	Attempt          int64      `json:"attempt"`
+	Instance         *string    `json:"instance"`
+	ApprovalCycles   int64      `json:"approval_cycles"`
+	Tool             *string    `json:"tool"`
+	Step             *string    `json:"step"`
+	StepHash         *string    `json:"step_hash"`
+	Reason           *string    `json:"reason"`
+	Summary          *string    `json:"summary"`
+	ParentID         *string    `json:"parent_id"`
+	ParkKind         *string    `json:"park_kind"`
+	ParkReason       *string    `json:"park_reason"`
+	Fingerprint      *string    `json:"fingerprint"`
+	PromptID         *string    `json:"prompt_id"`
+	SpentUSD         float64    `json:"spent_usd"`
+	UsedSeconds      int64      `json:"used_seconds"`
+	AllowanceUSD     float64    `json:"allowance_usd"`
+	AllowanceSeconds int64      `json:"allowance_seconds"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	DeliveredAt      *time.Time `json:"delivered_at"`
+	ClaimedAt        *time.Time `json:"claimed_at"`
+	ExpiresAt        *time.Time `json:"expires_at"`
+	NotifiedAt       *time.Time `json:"notified_at"`
 }
 
 // Request states the client acts on (PeerRequestState).
@@ -356,10 +363,75 @@ func (c *Client) PostResult(ctx context.Context, p ResultPost) (ResultAck, error
 
 // Wait reads a request, waiting up to wait (at most MaxWait) for it to end.
 func (c *Client) Wait(ctx context.Context, id string, wait time.Duration) (Request, error) {
+	return c.wait(ctx, id, wait, false)
+}
+
+// WaitMarkRead is Wait, marking any unread result message for this request read
+// once it is terminal.
+func (c *Client) WaitMarkRead(ctx context.Context, id string, wait time.Duration) (Request, error) {
+	return c.wait(ctx, id, wait, true)
+}
+
+func (c *Client) wait(ctx context.Context, id string, wait time.Duration, markRead bool) (Request, error) {
 	wait = min(max(wait, 0), MaxWait)
 	secs := int(wait / time.Second)
+	path := "/peer/requests/" + url.PathEscape(id) + "?wait=" + strconv.Itoa(secs)
+	if markRead {
+		path += "&mark_read=1"
+	}
 	var r Request
-	return r, c.doWith(ctx, http.MethodGet, "/peer/requests/"+url.PathEscape(id)+"?wait="+strconv.Itoa(secs), nil, time.Duration(secs)*time.Second, nil, &r)
+	return r, c.doWith(ctx, http.MethodGet, path, nil, time.Duration(secs)*time.Second, nil, &r)
+}
+
+// RequestDetail is a request and its linked status/result messages.
+type RequestDetail struct {
+	Request  Request   `json:"request"`
+	Messages []Message `json:"messages"`
+}
+
+// RequestDetail reads a request and its linked messages. Against an older hub
+// without /detail (404 not_found), it falls back to Wait(0) with empty messages.
+func (c *Client) RequestDetail(ctx context.Context, id string) (RequestDetail, error) {
+	var d RequestDetail
+	err := c.do(ctx, http.MethodGet, "/peer/requests/"+url.PathEscape(id)+"/detail", nil, &d)
+	if IsProblem(err, "not_found") {
+		r, werr := c.Wait(ctx, id, 0)
+		if werr != nil {
+			return RequestDetail{}, werr
+		}
+		return RequestDetail{Request: r, Messages: []Message{}}, nil
+	}
+	if err != nil {
+		return RequestDetail{}, err
+	}
+	if d.Messages == nil {
+		d.Messages = []Message{}
+	}
+	return d, nil
+}
+
+// HostInfo is a peer host as GET /peer/hosts reports it.
+type HostInfo struct {
+	Name         string    `json:"name"`
+	Up           bool      `json:"up"`
+	Busy         bool      `json:"busy"`
+	LastSeenAt   time.Time `json:"last_seen_at"`
+	Version      string    `json:"version,omitempty"`
+	VersionState string    `json:"version_state,omitempty"`
+	Gate         string    `json:"gate"`
+	Description  string    `json:"description,omitempty"`
+}
+
+// Hosts returns every host known to the hub and its live listener state.
+func (c *Client) Hosts(ctx context.Context) ([]HostInfo, error) {
+	var hs []HostInfo
+	if err := c.do(ctx, http.MethodGet, "/peer/hosts", nil, &hs); err != nil {
+		return nil, err
+	}
+	if hs == nil {
+		hs = []HostInfo{}
+	}
+	return hs, nil
 }
 
 // RunAPI is the hub's run-scoped operations for the run launcher and the
@@ -437,12 +509,20 @@ type Activity struct {
 // List returns recent requests (only those in state, when set) and
 // messages, each newest first. limit <= 0 leaves the hub's default.
 func (c *Client) List(ctx context.Context, limit int, state string) (Activity, error) {
+	return c.ListFiltered(ctx, limit, state, "")
+}
+
+// ListFiltered is List with an optional host filter (sender or target).
+func (c *Client) ListFiltered(ctx context.Context, limit int, state, host string) (Activity, error) {
 	q := url.Values{}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
 	if state != "" {
 		q.Set("state", state)
+	}
+	if host != "" {
+		q.Set("host", host)
 	}
 	path := "/peer/list"
 	if len(q) > 0 {

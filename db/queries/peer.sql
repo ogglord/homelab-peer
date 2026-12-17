@@ -55,6 +55,16 @@ SELECT * FROM peer_messages WHERE target = ? AND NOT read ORDER BY seq LIMIT ?;
 -- name: MarkPeerMessageRead :exec
 UPDATE peer_messages SET read = TRUE WHERE seq = ?;
 
+-- name: MarkPeerRequestResultRead :exec
+UPDATE peer_messages SET read = TRUE
+WHERE request_id = sqlc.arg(request_id) AND target = sqlc.arg(target) AND kind = 'result' AND NOT read;
+
+-- name: ListPeerMessagesForRequest :many
+SELECT * FROM peer_messages WHERE request_id = ? ORDER BY seq;
+
+-- name: ListPeerMessagesForRequestAfter :many
+SELECT * FROM peer_messages WHERE request_id = sqlc.arg(request_id) AND seq > sqlc.arg(after) ORDER BY seq;
+
 -- Everything a host acknowledged has been delivered.
 -- name: MarkPeerMessagesDelivered :exec
 UPDATE peer_messages SET delivered = TRUE
@@ -205,6 +215,12 @@ WHERE id = sqlc.arg(id) AND state = 'parked' AND approval_cycles = sqlc.arg(roun
 -- Requests in one state, newest first (operator view).
 -- name: ListPeerRequestsByState :many
 SELECT * FROM peer_requests WHERE state = ? ORDER BY created_at DESC, id LIMIT ?;
+
+-- name: ListRecentPeerRequestsForHost :many
+SELECT * FROM peer_requests WHERE sender = sqlc.arg(host) OR target = sqlc.arg(host) ORDER BY created_at DESC, id LIMIT sqlc.arg(limit);
+
+-- name: ListPeerRequestsByStateForHost :many
+SELECT * FROM peer_requests WHERE state = sqlc.arg(state) AND (sender = sqlc.arg(host) OR target = sqlc.arg(host)) ORDER BY created_at DESC, id LIMIT sqlc.arg(limit);
 
 -- name: GetMeta :one
 SELECT value FROM meta WHERE key = ?;

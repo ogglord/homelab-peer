@@ -266,6 +266,62 @@ func (s *Service) Status(ctx context.Context) (HubStatus, error) {
 	return st, nil
 }
 
+// PeerHost is a peer host as agents see it via GET /peer/hosts.
+type PeerHost struct {
+	Name         string
+	Up           bool
+	Busy         bool
+	LastSeenAt   time.Time
+	Version      string
+	VersionState string
+	Gate         string // "verified", "unverified", or "unknown"
+	Description  string
+}
+
+// PeerHosts returns every known host with its live listener state, busy flag,
+// version, gate state and description.
+func (s *Service) PeerHosts(ctx context.Context) ([]PeerHost, error) {
+	hosts, err := s.st.Hosts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	running, err := s.st.RunningHosts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	busy := make(map[string]bool, len(running))
+	for _, name := range running {
+		busy[name] = true
+	}
+	out := make([]PeerHost, 0, len(hosts))
+	for _, h := range hosts {
+		up, contact, gateUnverified, ver, desc := s.broker.hostSnapshot(h.Name)
+		lastSeen := h.LastSeenAt
+		if contact.After(lastSeen) {
+			lastSeen = contact
+		}
+		gate := "unknown"
+		if up {
+			if gateUnverified {
+				gate = "unverified"
+			} else {
+				gate = "verified"
+			}
+		}
+		out = append(out, PeerHost{
+			Name:         h.Name,
+			Up:           up,
+			Busy:         busy[h.Name],
+			LastSeenAt:   lastSeen,
+			Version:      ver,
+			VersionState: versionState(ver, s.cfg.Version),
+			Gate:         gate,
+			Description:  desc,
+		})
+	}
+	return out, nil
+}
+
 // Messages lists recent status and result messages, newest first.
 func (s *Service) Messages(ctx context.Context, limit int) ([]Message, error) {
 	return s.st.RecentMessages(ctx, clampLimit(limit))
@@ -406,6 +462,9 @@ func (s *Service) sendStatus(ctx context.Context, c Caller, in Send) (SendResult
 	if err == nil && prev == nil {
 		m.Seq = seq
 		s.broker.publish(m)
+		if m.RequestID != "" {
+			s.changed(m.RequestID)
+		}
 	}
 	s.pubMu.Unlock()
 	if err != nil {

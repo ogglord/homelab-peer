@@ -80,6 +80,7 @@ func serviceCommand(e env) *cli.Command {
 			&cli.StringFlag{Name: "model", Usage: "model for runs"},
 			&cli.StringFlag{Name: "claude", Usage: `claude binary, "auto" or "none"`},
 			&cli.StringFlag{Name: "checkout", Usage: "git checkout each request runs in a worktree of, kept until the request ends"},
+			&cli.StringFlag{Name: "description", Usage: "short line describing what this host is for (shown in `peer hosts`)"},
 			&cli.StringFlag{Name: "restart-on-upgrade", Usage: "installed peer binary (a symlink) to run the listener from and restart it on when it changes"},
 			&cli.StringFlag{Name: "log", Usage: "log file, rotated to <log>.1 past 5 MB (default: " + serviceLogName + " next to this binary; - for stderr)"},
 			&cli.StringFlag{Name: "home", Usage: "HOME for the listener and its runs"},
@@ -105,6 +106,7 @@ type serviceFile struct {
 	Home         string   `json:"home"`
 	Claude       string   `json:"claude"`
 	Checkout     string   `json:"checkout"`
+	Description  string   `json:"description"`
 	// RestartOnUpgrade is listen's --restart-on-upgrade.
 	RestartOnUpgrade string `json:"restart_on_upgrade"`
 }
@@ -149,6 +151,7 @@ type serviceSettings struct {
 	Log         string // "-": stderr
 	Lock        string
 	Checkout    string
+	Description string
 	Claude      string // "" when none was found: no runs
 	Home        string // "" inherits
 	// RestartOnUpgrade is the installed peer the listener runs from and
@@ -204,6 +207,7 @@ func resolveService(c *cli.Context, peer string, getenv func(string) string) (se
 	s.PolicyFile = pick("policy-file", f.PolicyFile)
 	s.Model = pick("model", f.Model)
 	s.Checkout = pick("checkout", f.Checkout)
+	s.Description = pick("description", f.Description)
 	s.RestartOnUpgrade = pick("restart-on-upgrade", f.RestartOnUpgrade)
 	s.Log = pick("log", f.Log)
 	if s.Log == "" {
@@ -311,6 +315,9 @@ func (s serviceSettings) listenArgs() []string {
 	}
 	if s.Checkout != "" {
 		a = append(a, "--checkout", s.Checkout)
+	}
+	if s.Description != "" {
+		a = append(a, "--description", s.Description)
 	}
 	if s.RestartOnUpgrade != "" {
 		a = append(a, "--restart-on-upgrade", s.RestartOnUpgrade)

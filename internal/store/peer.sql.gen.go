@@ -654,6 +654,89 @@ func (q *Queries) ListPeerInbox(ctx context.Context, arg ListPeerInboxParams) ([
 	return items, nil
 }
 
+const listPeerMessagesForRequest = `-- name: ListPeerMessagesForRequest :many
+SELECT seq, id, kind, request_id, sender, target, phase, body, created_at, delivered, read FROM peer_messages WHERE request_id = ? ORDER BY seq
+`
+
+func (q *Queries) ListPeerMessagesForRequest(ctx context.Context, requestID *string) ([]PeerMessage, error) {
+	rows, err := q.db.QueryContext(ctx, listPeerMessagesForRequest, requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PeerMessage
+	for rows.Next() {
+		var i PeerMessage
+		if err := rows.Scan(
+			&i.Seq,
+			&i.ID,
+			&i.Kind,
+			&i.RequestID,
+			&i.Sender,
+			&i.Target,
+			&i.Phase,
+			&i.Body,
+			&i.CreatedAt,
+			&i.Delivered,
+			&i.Read,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPeerMessagesForRequestAfter = `-- name: ListPeerMessagesForRequestAfter :many
+SELECT seq, id, kind, request_id, sender, target, phase, body, created_at, delivered, read FROM peer_messages WHERE request_id = ?1 AND seq > ?2 ORDER BY seq
+`
+
+type ListPeerMessagesForRequestAfterParams struct {
+	RequestID *string
+	After     int64
+}
+
+func (q *Queries) ListPeerMessagesForRequestAfter(ctx context.Context, arg ListPeerMessagesForRequestAfterParams) ([]PeerMessage, error) {
+	rows, err := q.db.QueryContext(ctx, listPeerMessagesForRequestAfter, arg.RequestID, arg.After)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PeerMessage
+	for rows.Next() {
+		var i PeerMessage
+		if err := rows.Scan(
+			&i.Seq,
+			&i.ID,
+			&i.Kind,
+			&i.RequestID,
+			&i.Sender,
+			&i.Target,
+			&i.Phase,
+			&i.Body,
+			&i.CreatedAt,
+			&i.Delivered,
+			&i.Read,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPeerRequestsByState = `-- name: ListPeerRequestsByState :many
 SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id FROM peer_requests WHERE state = ? ORDER BY created_at DESC, id LIMIT ?
 `
@@ -666,6 +749,69 @@ type ListPeerRequestsByStateParams struct {
 // Requests in one state, newest first (operator view).
 func (q *Queries) ListPeerRequestsByState(ctx context.Context, arg ListPeerRequestsByStateParams) ([]PeerRequest, error) {
 	rows, err := q.db.QueryContext(ctx, listPeerRequestsByState, arg.State, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PeerRequest
+	for rows.Next() {
+		var i PeerRequest
+		if err := rows.Scan(
+			&i.ID,
+			&i.Sender,
+			&i.Target,
+			&i.Text,
+			&i.State,
+			&i.Attempt,
+			&i.Instance,
+			&i.RunTokenHash,
+			&i.DeliveredAt,
+			&i.ClaimedAt,
+			&i.ExpiresAt,
+			&i.ApprovalCycles,
+			&i.Tool,
+			&i.Step,
+			&i.StepHash,
+			&i.NotifiedAt,
+			&i.ParentID,
+			&i.Reason,
+			&i.Summary,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ParkKind,
+			&i.Fingerprint,
+			&i.ParkReason,
+			&i.SpentUsd,
+			&i.UsedSeconds,
+			&i.AllowanceUsd,
+			&i.AllowanceSeconds,
+			&i.PromptID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPeerRequestsByStateForHost = `-- name: ListPeerRequestsByStateForHost :many
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id FROM peer_requests WHERE state = ?1 AND (sender = ?2 OR target = ?2) ORDER BY created_at DESC, id LIMIT ?3
+`
+
+type ListPeerRequestsByStateForHostParams struct {
+	State string
+	Host  string
+	Limit int64
+}
+
+func (q *Queries) ListPeerRequestsByStateForHost(ctx context.Context, arg ListPeerRequestsByStateForHostParams) ([]PeerRequest, error) {
+	rows, err := q.db.QueryContext(ctx, listPeerRequestsByStateForHost, arg.State, arg.Host, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -970,6 +1116,68 @@ func (q *Queries) ListRecentPeerRequests(ctx context.Context, limit int64) ([]Pe
 	return items, nil
 }
 
+const listRecentPeerRequestsForHost = `-- name: ListRecentPeerRequestsForHost :many
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id FROM peer_requests WHERE sender = ?1 OR target = ?1 ORDER BY created_at DESC, id LIMIT ?2
+`
+
+type ListRecentPeerRequestsForHostParams struct {
+	Host  string
+	Limit int64
+}
+
+func (q *Queries) ListRecentPeerRequestsForHost(ctx context.Context, arg ListRecentPeerRequestsForHostParams) ([]PeerRequest, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentPeerRequestsForHost, arg.Host, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PeerRequest
+	for rows.Next() {
+		var i PeerRequest
+		if err := rows.Scan(
+			&i.ID,
+			&i.Sender,
+			&i.Target,
+			&i.Text,
+			&i.State,
+			&i.Attempt,
+			&i.Instance,
+			&i.RunTokenHash,
+			&i.DeliveredAt,
+			&i.ClaimedAt,
+			&i.ExpiresAt,
+			&i.ApprovalCycles,
+			&i.Tool,
+			&i.Step,
+			&i.StepHash,
+			&i.NotifiedAt,
+			&i.ParentID,
+			&i.Reason,
+			&i.Summary,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ParkKind,
+			&i.Fingerprint,
+			&i.ParkReason,
+			&i.SpentUsd,
+			&i.UsedSeconds,
+			&i.AllowanceUsd,
+			&i.AllowanceSeconds,
+			&i.PromptID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUnnotifiedParkedPeerRequests = `-- name: ListUnnotifiedParkedPeerRequests :many
 SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id FROM peer_requests WHERE state = 'parked' AND notified_at IS NULL ORDER BY updated_at, id
 `
@@ -1073,6 +1281,21 @@ func (q *Queries) MarkPeerRequestDelivered(ctx context.Context, arg MarkPeerRequ
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const markPeerRequestResultRead = `-- name: MarkPeerRequestResultRead :exec
+UPDATE peer_messages SET read = TRUE
+WHERE request_id = ?1 AND target = ?2 AND kind = 'result' AND NOT read
+`
+
+type MarkPeerRequestResultReadParams struct {
+	RequestID *string
+	Target    string
+}
+
+func (q *Queries) MarkPeerRequestResultRead(ctx context.Context, arg MarkPeerRequestResultReadParams) error {
+	_, err := q.db.ExecContext(ctx, markPeerRequestResultRead, arg.RequestID, arg.Target)
+	return err
 }
 
 const parkPeerRequest = `-- name: ParkPeerRequest :execrows
