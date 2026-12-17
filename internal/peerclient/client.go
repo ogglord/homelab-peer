@@ -227,11 +227,6 @@ func (c *Client) Send(ctx context.Context, s Send) (SendResult, error) {
 	return r, c.doWith(ctx, http.MethodPost, "/peer/send", hdr, 0, s, &r)
 }
 
-// SendRequest sends a request for target to run.
-func (c *Client) SendRequest(ctx context.Context, id, target, text string) (SendResult, error) {
-	return c.SendRequestWithRepo(ctx, id, target, text, "")
-}
-
 // SendRequestWithRepo sends a request for target to run in a named checkout.
 func (c *Client) SendRequestWithRepo(ctx context.Context, id, target, text, repo string) (SendResult, error) {
 	return c.Send(ctx, Send{ID: id, Kind: KindRequest, Target: target, Text: text, Repo: repo})
@@ -500,13 +495,8 @@ type Activity struct {
 	Messages []json.RawMessage `json:"messages"`
 }
 
-// List returns recent requests (only those in state, when set) and
-// messages, each newest first. limit <= 0 leaves the hub's default.
-func (c *Client) List(ctx context.Context, limit int, state string) (Activity, error) {
-	return c.ListFiltered(ctx, limit, state, "")
-}
-
-// ListFiltered is List with an optional host filter (sender or target).
+// ListFiltered returns recent requests (filtered by state and/or host when
+// set) and messages, each newest first. limit <= 0 leaves the hub's default.
 func (c *Client) ListFiltered(ctx context.Context, limit int, state, host string) (Activity, error) {
 	q := url.Values{}
 	if limit > 0 {

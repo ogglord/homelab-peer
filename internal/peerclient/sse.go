@@ -96,23 +96,13 @@ func splitLines(data []byte, atEOF bool) (int, []byte, error) {
 	return i + 1, data[:i], nil
 }
 
-// Stream opens the caller's message stream for instance after cursor and
-// calls onMessage for each message frame, in order, and onRequest (when set)
-// for each request frame, until the stream ends.
-// opened runs once the hub answered 200. A stream silent for longer than
-// idle (the hub pings every 20 s) is treated as dead. It returns nil when
-// the hub closed the stream cleanly, a *StreamError for the hub's error
-// frame, a *Problem when the hub refused the stream, or the read error.
-func (c *Client) Stream(ctx context.Context, instance string, after int64, idle time.Duration, opened func(), onMessage func(Message) error, onRequest func(RequestFrame) error) error {
-	return c.StreamWithCancel(ctx, instance, after, idle, opened, onMessage, onRequest, nil)
-}
-
-// StreamWithCancel is Stream plus an optional onCancel callback for `event: cancel` frames.
-func (c *Client) StreamWithCancel(ctx context.Context, instance string, after int64, idle time.Duration, opened func(), onMessage func(Message) error, onRequest func(RequestFrame) error, onCancel func(string) error) error {
+// openSSE opens an SSE stream at path, calls opened once the hub answers 200,
+// enforces an idle watchdog, handles error frames, and dispatches every other
+// frame to onFrame.
+func (c *Client) openSSE(ctx context.Context, path string, idle time.Duration, opened func(), onFrame func(frame) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	q := url.Values{"instance": {instance}, "after": {strconv.FormatInt(after, 10)}}
-	resp, err := c.send(ctx, http.MethodGet, "/peer/stream?"+q.Encode(), nil, nil)
+	resp, err := c.send(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -123,13 +113,43 @@ func (c *Client) StreamWithCancel(ctx context.Context, instance string, after in
 	if opened != nil {
 		opened()
 	}
+	if idle <= 0 {
+		idle = DefaultIdleTimeout
+	}
 	errIdle := fmt.Errorf("no data from the hub for %s", idle)
 	watchdog := time.AfterFunc(idle, func() { cancel(errIdle) })
 	defer watchdog.Stop()
 
 	err = readFrames(resp.Body, func() { watchdog.Reset(idle) }, func(f frame) error {
+		if f.event == "error" {
+			var e struct {
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal([]byte(f.data), &e)
+			return &StreamError{Message: e.Message}
+		}
+		return onFrame(f)
+	})
+	if cause := context.Cause(ctx); cause == errIdle {
+		return &UnreachableError{Hub: c.base, Err: errIdle}
+	}
+	return err
+}
+
+// StreamWithCancel opens the caller's message stream for instance after cursor
+// and calls onMessage, onRequest, and onCancel (each when set) until the stream
+// ends. opened runs once the hub answered 200. A stream silent for longer than
+// idle (the hub pings every 20 s) is treated as dead. It returns nil when the
+// hub closed the stream cleanly, a *StreamError for the hub's error frame, a
+// *Problem when the hub refused the stream, or the read error.
+func (c *Client) StreamWithCancel(ctx context.Context, instance string, after int64, idle time.Duration, opened func(), onMessage func(Message) error, onRequest func(RequestFrame) error, onCancel func(string) error) error {
+	q := url.Values{"instance": {instance}, "after": {strconv.FormatInt(after, 10)}}
+	return c.openSSE(ctx, "/peer/stream?"+q.Encode(), idle, opened, func(f frame) error {
 		switch f.event {
 		case "message":
+			if onMessage == nil {
+				return nil
+			}
 			var m Message
 			if err := json.Unmarshal([]byte(f.data), &m); err != nil {
 				return fmt.Errorf("undecodable message frame: %w", err)
@@ -157,47 +177,20 @@ func (c *Client) StreamWithCancel(ctx context.Context, instance string, after in
 			if c.RequestID != "" {
 				return onCancel(c.RequestID)
 			}
-		case "error":
-			var e struct {
-				Message string `json:"message"`
-			}
-			_ = json.Unmarshal([]byte(f.data), &e)
-			return &StreamError{Message: e.Message}
 		}
 		return nil
 	})
-	if cause := context.Cause(ctx); cause == errIdle {
-		return &UnreachableError{Hub: c.base, Err: errIdle}
-	}
-	return err
 }
 
 // WatchRequest opens the SSE stream of state changes and linked messages for
 // request id after cursor seq, until the request reaches a terminal state,
 // onState/onMessage returns an error, or ctx ends.
 func (c *Client) WatchRequest(ctx context.Context, id string, after int64, markRead bool, idle time.Duration, onState func(Request) error, onMessage func(Message) error) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	q := url.Values{"after": {strconv.FormatInt(after, 10)}}
 	if markRead {
 		q.Set("mark_read", "1")
 	}
-	resp, err := c.send(ctx, http.MethodGet, "/peer/requests/"+url.PathEscape(id)+"/events?"+q.Encode(), nil, nil)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return readProblem(resp)
-	}
-	if idle <= 0 {
-		idle = DefaultIdleTimeout
-	}
-	errIdle := fmt.Errorf("no data from the hub for %s", idle)
-	watchdog := time.AfterFunc(idle, func() { cancel(errIdle) })
-	defer watchdog.Stop()
-
-	err = readFrames(resp.Body, func() { watchdog.Reset(idle) }, func(f frame) error {
+	return c.openSSE(ctx, "/peer/requests/"+url.PathEscape(id)+"/events?"+q.Encode(), idle, nil, func(f frame) error {
 		switch f.event {
 		case "state":
 			if onState == nil {
@@ -217,17 +210,7 @@ func (c *Client) WatchRequest(ctx context.Context, id string, after int64, markR
 				return fmt.Errorf("undecodable message frame: %w", err)
 			}
 			return onMessage(m)
-		case "error":
-			var e struct {
-				Message string `json:"message"`
-			}
-			_ = json.Unmarshal([]byte(f.data), &e)
-			return &StreamError{Message: e.Message}
 		}
 		return nil
 	})
-	if cause := context.Cause(ctx); cause == errIdle {
-		return &UnreachableError{Hub: c.base, Err: errIdle}
-	}
-	return err
 }
