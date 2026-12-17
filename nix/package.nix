@@ -21,7 +21,7 @@ let
     buildGoModule (
       {
         inherit version src;
-        vendorHash = "sha256-c4CPHyyfIb+eNmf8ScaxYoNO0v1zWvp3eg/reOqmD6g=";
+        vendorHash = "sha256-5d6Y0Kzy8Ma5zkb/5ByR+dCQvq+odZcdN6NXnn7vZdQ=";
         env.CGO_ENABLED = "0";
         ldflags = [
           "-s"
