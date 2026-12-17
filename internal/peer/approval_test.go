@@ -61,18 +61,23 @@ func problemCode(b []byte) string {
 }
 
 // fakePrompter records prompts and withdrawals; fail makes delivery fail.
+// cancelable counts prompts sent with a context that can be cancelled.
 type fakePrompter struct {
-	mu        sync.Mutex
-	fail      bool
-	sent      []Request
-	withdrawn []Request
+	mu         sync.Mutex
+	fail       bool
+	sent       []Request
+	withdrawn  []Request
+	cancelable int
 }
 
-func (f *fakePrompter) SendPrompt(_ context.Context, r Request) (string, error) {
+func (f *fakePrompter) SendPrompt(ctx context.Context, r Request) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fail {
 		return "", errors.New("hub down")
+	}
+	if ctx.Done() != nil {
+		f.cancelable++
 	}
 	f.sent = append(f.sent, r)
 	return "prompt-" + r.ID, nil
@@ -88,6 +93,26 @@ func (f *fakePrompter) counts() (sent, withdrawn int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.sent), len(f.withdrawn)
+}
+
+// A park's prompt outlives the park report: the hook that sends it is
+// stopped with the run right after (#3).
+func TestParkPromptOutlivesTheReport(t *testing.T) {
+	t.Parallel()
+	h, _ := reqHub(t)
+	p := &fakePrompter{}
+	h.svc.SetPrompter(p)
+	h.hello(t, haCaller, haInst)
+	h.request(t, "r1", "homeassistant")
+	token := h.claim(t, "r1", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := h.svc.Park(ctx, haCaller, ParkIn{ID: "r1", Instance: haInst, Token: token, Attempt: 1, Tool: "Bash", Step: testStep}); err != nil {
+		t.Fatal(err)
+	}
+	if sent, _ := p.counts(); sent != 1 || p.cancelable != 0 {
+		t.Fatalf("prompts sent %d, with a cancelable context %d", sent, p.cancelable)
+	}
 }
 
 // parkStep claims id at its current attempt and parks it on a step.

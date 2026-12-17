@@ -507,7 +507,8 @@ func (s *Service) Park(ctx context.Context, c Caller, in ParkIn) (Request, error
 		return r, nil
 	}
 	s.leftRunning(ctx, r)
-	s.prompt(ctx, r)
+	// The hook's report ends when the listener stops the run, so its context must not cut the prompt short (#3).
+	s.prompt(context.WithoutCancel(ctx), r)
 	return r, nil
 }
 
