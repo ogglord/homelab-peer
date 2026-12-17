@@ -6,10 +6,10 @@ description: Ask another host's agent to do something, or send a status note, th
 # peer — work across hosts through the peer hub
 
 The peer hub (the `peer` stack on homelab, tailnet node `homelab-hub`) is the
-only way across hosts: don't SSH to another host. Hosts: `homelab` and
-`homeassistant` run requests; `macbook` only sends them. What this host may
-send is on `peer doctor`'s capability line; the hub refuses the rest
-(`not_permitted`). Code and design: github.com/ogglord/homelab-peer.
+only way across hosts: don't SSH to another host. `devbox` and `macbook` only
+send requests (never target them). What this host may send is on
+`peer doctor`'s capability line; the hub refuses the rest (`not_permitted`).
+Code and design: github.com/ogglord/homelab-peer.
 
 Hub: `--hub`, else `$PEER_HUB_URL`, else the address `peer service install`
 saved (`~/.config/peer/hub`, or `peer.json` beside the binary on the Home
@@ -18,7 +18,7 @@ this host's listener runs is fine.
 
 | Need | Command |
 | --- | --- |
-| Another host's agent does something | `peer send request --target <host> --wait "<task>"` |
+| Another host's agent does something | `peer send request --target <host> --wait - <<'EOF'` … `EOF` |
 | Tell a host where something stands | `peer send status --target <host> --phase info\|started\|progress\|blocked\|done\|failed "<text>"` |
 | Check on a request | `peer wait --timeout 1m <id>` |
 | What other hosts sent here | `peer inbox`, then `peer result <sender> <id>` |
@@ -28,6 +28,9 @@ Requests sent to this host are run by its listener, not this session.
 
 ## Requests
 
+- Pass the task on stdin with a quoted heredoc (`- <<'EOF'`): an inline
+  double-quoted task lets your local shell expand backticks and `$vars` before
+  `peer` sees them.
 - Each starts a fresh headless Claude run in the target's own repo. Write it
   for a colleague who can't see this conversation: what to do, what to send
   back. Keep it small: a run out of turns fails `no_output`.
@@ -40,7 +43,8 @@ Requests sent to this host are run by its listener, not this session.
   every other option, validates the result and masks secrets in its output.
   It needs no approval. Never ask it to restart or update its own add-on
   (`ha_agent`): that kills the run, and the owner does it in HA.
-- `--wait` (default 10m) exits 0 only on `done`. A timeout leaves the request
+- `--wait` is a boolean flag (default timeout 10m; change it with `--timeout`,
+  never `--wait 8m`). It exits 0 only on `done`. A timeout leaves the request
   running: `peer wait <id>` again, don't resend. `--id` is only for retrying
   after a lost answer; an id never runs twice. Status notes arrive in `peer inbox`.
 
@@ -50,7 +54,7 @@ Requests sent to this host are run by its listener, not this session.
 | `denied` | Report it; don't resend. |
 | `failed: gate_unverified` | The listener can't prove its tool gate: the user checks that host's listener log. |
 | `failed: listener_lost`, `timeout`, or "listener is stopping" | `peer doctor`, then resend with a new id. |
-| `expired` | Unclaimed for 24 h: the target's listener is down. |
+| `expired` | The 24 h deadline passed before the request finished — it may have been unclaimed, parked for approval, or run several times. Inspect its state and recent messages before resending. |
 
 ## Secrets
 

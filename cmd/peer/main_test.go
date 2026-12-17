@@ -253,3 +253,56 @@ func TestListPrintsRequestsAndMessages(t *testing.T) {
 		t.Fatalf("filtered list: %+v", r)
 	}
 }
+
+func TestSendRequestRefusesDurationAfterWait(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	lab := h.Serve(homelabCaller)
+
+	for _, args := range [][]string{
+		{"--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--wait", "8m", "check", "status"},
+		{"--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--wait", "15m", "-"},
+		{"--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--wait", "3m"},
+	} {
+		r := peerCmd("stdin task\n", args...)
+		if r.code == 0 {
+			t.Fatalf("%v unexpectedly succeeded: %+v", args, r)
+		}
+		if !strings.Contains(r.stderr, "--timeout") {
+			t.Fatalf("%v stderr = %q, want hint about --timeout", args, r.stderr)
+		}
+	}
+
+	// Ensure no request was actually sent to the hub.
+	r := peerCmd("", "--json", "--hub", lab.URL(), "list")
+	if r.code != 0 {
+		t.Fatalf("list: %+v", r)
+	}
+	if rs := r.json(t, r.out)["requests"].([]any); len(rs) != 0 {
+		t.Fatalf("refused requests still reached hub: %v", rs)
+	}
+}
+
+func TestSendRequestWarnsOnEmptyBackticks(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	lab := h.Serve(homelabCaller)
+
+	// Empty backtick pair warns on stderr but still sends.
+	r := peerCmd("", "--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--id", "bt-1", "run `` on homelab")
+	if r.code != 0 {
+		t.Fatalf("send with empty backticks failed: %+v", r)
+	}
+	if !strings.Contains(r.stderr, "warning:") || !strings.Contains(r.stderr, "EOF") {
+		t.Fatalf("expected backtick warning on stderr, got %q", r.stderr)
+	}
+
+	// Triple-backtick code fence does NOT warn.
+	r = peerCmd("check this:\n```sh\nhostname\n```\n", "--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--id", "bt-2", "-")
+	if r.code != 0 {
+		t.Fatalf("send with code fence failed: %+v", r)
+	}
+	if strings.Contains(r.stderr, "warning:") {
+		t.Fatalf("unexpected warning on code fence: %q", r.stderr)
+	}
+}

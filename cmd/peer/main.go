@@ -330,9 +330,19 @@ func (e env) sendOutput(c *cli.Context, res peerclient.SendResult) error {
 }
 
 func (e env) sendRequest(c *cli.Context) error {
-	text, err := e.requestText(c)
+	text, fromStdin, err := e.requestText(c)
 	if err != nil {
 		return err
+	}
+	if c.Bool("wait") && !fromStdin {
+		if fields := strings.Fields(text); len(fields) > 0 {
+			if d, err := time.ParseDuration(fields[0]); err == nil && d > 0 {
+				return fmt.Errorf("--wait takes no value (use --timeout %s); refusing task starting with duration %q (pass the task on stdin with - if intentional)", fields[0], fields[0])
+			}
+		}
+	}
+	if hasEmptyBacktickPair(text) {
+		fmt.Fprintln(e.err, "warning: request text contains empty backticks (``); if your shell expanded a command, pass the task on stdin with - <<'EOF'")
 	}
 	id := c.String("id")
 	if id == "" {
@@ -356,23 +366,45 @@ func (e env) sendRequest(c *cli.Context) error {
 }
 
 // requestText is the request's text: the arguments, or stdin for a lone -.
-func (e env) requestText(c *cli.Context) (string, error) {
+func (e env) requestText(c *cli.Context) (text string, fromStdin bool, err error) {
 	args := c.Args().Slice()
 	if len(args) == 1 && args[0] == "-" {
+		fromStdin = true
 		raw, err := io.ReadAll(io.LimitReader(e.in, maxRequestText+1))
 		if err != nil {
-			return "", err
+			return "", true, err
 		}
 		if len(raw) > maxRequestText {
-			return "", fmt.Errorf("request text is longer than %d bytes", maxRequestText)
+			return "", true, fmt.Errorf("request text is longer than %d bytes", maxRequestText)
 		}
 		args = []string{strings.TrimRight(string(raw), "\n")}
 	}
-	text := strings.Join(args, " ")
+	text = strings.Join(args, " ")
 	if strings.TrimSpace(text) == "" {
-		return "", errors.New("request text is required (or - to read it from stdin)")
+		return "", fromStdin, errors.New("request text is required (or - to read it from stdin)")
 	}
-	return text, nil
+	return text, fromStdin, nil
+}
+
+// hasEmptyBacktickPair reports whether s contains a run of exactly two
+// backticks (“), which suggests a shell expanded an inline command
+// substitution to nothing. Longer runs such as markdown ``` fences are ignored.
+func hasEmptyBacktickPair(s string) bool {
+	for i := 0; i < len(s); {
+		if s[i] != '`' {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] == '`' {
+			j++
+		}
+		if j-i == 2 {
+			return true
+		}
+		i = j
+	}
+	return false
 }
 
 // maxRequestText is the hub's limit (16384 characters), checked in bytes
