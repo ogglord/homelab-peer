@@ -168,9 +168,9 @@ page, so no agent on a peer host can enrol a key.
 You approve each of these before the stack starts.
 
 - Route: `peer.<your domain>` to port 8080 in the stack.
-- Network: out to the addresses you give in `HEMMA_ADDRESS` on port 8788/tcp.
-- Network: out to the addresses you give in `HEMMA_ADDRESS` on port 41641/udp.
-- Network: out to the host on port 41641/udp.
+- Outbound access: to the addresses you give in `HEMMA_ADDRESS` on port 8788/tcp.
+- Outbound access: to the addresses you give in `HEMMA_ADDRESS` on port 41641/udp.
+- Outbound access: to the host on port 41641/udp.
 
 ## Variables
 
@@ -187,7 +187,7 @@ You approve each of these before the stack starts.
 
 ## Backup
 
-The stack recommends these folders. None is backed up until you add it to a backup.
+The stack recommends these directories. None is backed up until you add it to a backup.
 
 - Hub database and network identity: `/var/lib/peer-hub` in the stack.
 
