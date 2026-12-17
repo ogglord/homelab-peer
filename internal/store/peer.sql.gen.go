@@ -116,6 +116,21 @@ func (q *Queries) ClaimPeerRequest(ctx context.Context, arg ClaimPeerRequestPara
 	return result.RowsAffected()
 }
 
+const clearPeerRequestGrants = `-- name: ClearPeerRequestGrants :execrows
+UPDATE peer_requests SET granted_round = NULL
+WHERE granted_round IS NOT NULL AND expires_at IS NOT NULL
+`
+
+// An approver change clears every grant of a request not ended: the phone
+// that signed it no longer decides.
+func (q *Queries) ClearPeerRequestGrants(ctx context.Context) (int64, error) {
+	result, err := q.db.ExecContext(ctx, clearPeerRequestGrants)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMeta = `-- name: DeleteMeta :exec
 DELETE FROM meta WHERE key = ?
 `
@@ -253,7 +268,7 @@ func (q *Queries) GetPeerMessageOutcome(ctx context.Context, arg GetPeerMessageO
 }
 
 const getPeerRequest = `-- name: GetPeerRequest :one
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE id = ?
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE id = ?
 `
 
 func (q *Queries) GetPeerRequest(ctx context.Context, id string) (PeerRequest, error) {
@@ -290,12 +305,14 @@ func (q *Queries) GetPeerRequest(ctx context.Context, id string) (PeerRequest, e
 		&i.AllowanceSeconds,
 		&i.PromptID,
 		&i.Repo,
+		&i.ParkGrantable,
+		&i.GrantedRound,
 	)
 	return i, err
 }
 
 const getPeerRequestByToken = `-- name: GetPeerRequestByToken :one
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE run_token_hash = ?
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE run_token_hash = ?
 `
 
 func (q *Queries) GetPeerRequestByToken(ctx context.Context, runTokenHash *string) (PeerRequest, error) {
@@ -332,8 +349,31 @@ func (q *Queries) GetPeerRequestByToken(ctx context.Context, runTokenHash *strin
 		&i.AllowanceSeconds,
 		&i.PromptID,
 		&i.Repo,
+		&i.ParkGrantable,
+		&i.GrantedRound,
 	)
 	return i, err
+}
+
+const grantPeerRequest = `-- name: GrantPeerRequest :execrows
+UPDATE peer_requests SET granted_round = approval_cycles
+WHERE id = ?1 AND state = 'approved' AND approval_cycles = ?2
+  AND park_grantable AND granted_round IS NULL
+`
+
+type GrantPeerRequestParams struct {
+	ID    string
+	Round int64
+}
+
+// A whole-request approval, in the transaction that approved its round:
+// the request is granted from that round on (docs/whole-request-approval.md).
+func (q *Queries) GrantPeerRequest(ctx context.Context, arg GrantPeerRequestParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, grantPeerRequest, arg.ID, arg.Round)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const insertPeerMessage = `-- name: InsertPeerMessage :one
@@ -438,7 +478,7 @@ func (q *Queries) InsertPeerRequest(ctx context.Context, arg InsertPeerRequestPa
 }
 
 const listDuePeerRequests = `-- name: ListDuePeerRequests :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, id
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, id
 `
 
 // Non-terminal requests whose expiry is due.
@@ -482,6 +522,8 @@ func (q *Queries) ListDuePeerRequests(ctx context.Context, expiresAt *int64) ([]
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -497,7 +539,7 @@ func (q *Queries) ListDuePeerRequests(ctx context.Context, expiresAt *int64) ([]
 }
 
 const listParkedPeerRequests = `-- name: ListParkedPeerRequests :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE state = 'parked' ORDER BY updated_at, id
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE state = 'parked' ORDER BY updated_at, id
 `
 
 // Every parked request: an approver change moves each to a new round.
@@ -541,6 +583,8 @@ func (q *Queries) ListParkedPeerRequests(ctx context.Context) ([]PeerRequest, er
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -744,7 +788,7 @@ func (q *Queries) ListPeerMessagesForRequestAfter(ctx context.Context, arg ListP
 }
 
 const listPeerRequestsByState = `-- name: ListPeerRequestsByState :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE state = ? ORDER BY created_at DESC, id LIMIT ?
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE state = ? ORDER BY created_at DESC, id LIMIT ?
 `
 
 type ListPeerRequestsByStateParams struct {
@@ -793,6 +837,8 @@ func (q *Queries) ListPeerRequestsByState(ctx context.Context, arg ListPeerReque
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -808,7 +854,7 @@ func (q *Queries) ListPeerRequestsByState(ctx context.Context, arg ListPeerReque
 }
 
 const listPeerRequestsByStateForHost = `-- name: ListPeerRequestsByStateForHost :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE state = ?1 AND (sender = ?2 OR target = ?2) ORDER BY created_at DESC, id LIMIT ?3
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE state = ?1 AND (sender = ?2 OR target = ?2) ORDER BY created_at DESC, id LIMIT ?3
 `
 
 type ListPeerRequestsByStateForHostParams struct {
@@ -857,6 +903,8 @@ func (q *Queries) ListPeerRequestsByStateForHost(ctx context.Context, arg ListPe
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -872,7 +920,7 @@ func (q *Queries) ListPeerRequestsByStateForHost(ctx context.Context, arg ListPe
 }
 
 const listPeerRequestsInState = `-- name: ListPeerRequestsInState :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE target = ? AND state = ? ORDER BY created_at, id
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE target = ? AND state = ? ORDER BY created_at, id
 `
 
 type ListPeerRequestsInStateParams struct {
@@ -920,6 +968,8 @@ func (q *Queries) ListPeerRequestsInState(ctx context.Context, arg ListPeerReque
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -935,7 +985,7 @@ func (q *Queries) ListPeerRequestsInState(ctx context.Context, arg ListPeerReque
 }
 
 const listPushablePeerRequests = `-- name: ListPushablePeerRequests :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests
 WHERE target = ? AND state IN ('waiting', 'approved')
 ORDER BY created_at, id
 `
@@ -981,6 +1031,8 @@ func (q *Queries) ListPushablePeerRequests(ctx context.Context, target string) (
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -1070,7 +1122,7 @@ func (q *Queries) ListRecentPeerOutcomes(ctx context.Context, limit int64) ([]Pe
 }
 
 const listRecentPeerRequests = `-- name: ListRecentPeerRequests :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests ORDER BY created_at DESC, id LIMIT ?
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests ORDER BY created_at DESC, id LIMIT ?
 `
 
 func (q *Queries) ListRecentPeerRequests(ctx context.Context, limit int64) ([]PeerRequest, error) {
@@ -1113,6 +1165,8 @@ func (q *Queries) ListRecentPeerRequests(ctx context.Context, limit int64) ([]Pe
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -1128,7 +1182,7 @@ func (q *Queries) ListRecentPeerRequests(ctx context.Context, limit int64) ([]Pe
 }
 
 const listRecentPeerRequestsForHost = `-- name: ListRecentPeerRequestsForHost :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE sender = ?1 OR target = ?1 ORDER BY created_at DESC, id LIMIT ?2
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE sender = ?1 OR target = ?1 ORDER BY created_at DESC, id LIMIT ?2
 `
 
 type ListRecentPeerRequestsForHostParams struct {
@@ -1176,6 +1230,8 @@ func (q *Queries) ListRecentPeerRequestsForHost(ctx context.Context, arg ListRec
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -1191,7 +1247,7 @@ func (q *Queries) ListRecentPeerRequestsForHost(ctx context.Context, arg ListRec
 }
 
 const listUnnotifiedParkedPeerRequests = `-- name: ListUnnotifiedParkedPeerRequests :many
-SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo FROM peer_requests WHERE state = 'parked' AND notified_at IS NULL ORDER BY updated_at, id
+SELECT id, sender, target, text, state, attempt, instance, run_token_hash, delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash, notified_at, parent_id, reason, summary, created_at, updated_at, park_kind, fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id, repo, park_grantable, granted_round FROM peer_requests WHERE state = 'parked' AND notified_at IS NULL ORDER BY updated_at, id
 `
 
 // Parked requests whose approval prompt was never delivered.
@@ -1235,6 +1291,8 @@ func (q *Queries) ListUnnotifiedParkedPeerRequests(ctx context.Context) ([]PeerR
 			&i.AllowanceSeconds,
 			&i.PromptID,
 			&i.Repo,
+			&i.ParkGrantable,
+			&i.GrantedRound,
 		); err != nil {
 			return nil, err
 		}
@@ -1316,32 +1374,35 @@ UPDATE peer_requests
 SET state = 'parked', approval_cycles = approval_cycles + 1, park_kind = ?1,
     tool = ?2, step = ?3, step_hash = ?4,
     fingerprint = ?5, park_reason = ?6,
-    spent_usd = MAX(spent_usd, CAST(?7 AS REAL)), used_seconds = used_seconds + ?8,
-    expires_at = ?9, updated_at = ?10, notified_at = NULL, prompt_id = NULL
-WHERE id = ?11 AND state = 'running' AND attempt = ?12 AND instance = ?13
-  AND run_token_hash = ?14
+    park_grantable = ?7,
+    spent_usd = MAX(spent_usd, CAST(?8 AS REAL)), used_seconds = used_seconds + ?9,
+    expires_at = ?10, updated_at = ?11, notified_at = NULL, prompt_id = NULL
+WHERE id = ?12 AND state = 'running' AND attempt = ?13 AND instance = ?14
+  AND run_token_hash = ?15
 `
 
 type ParkPeerRequestParams struct {
-	ParkKind    *string
-	Tool        *string
-	Step        *string
-	StepHash    *string
-	Fingerprint *string
-	ParkReason  *string
-	SpentUsd    float64
-	UsedSeconds int64
-	ExpiresAt   *int64
-	Now         int64
-	ID          string
-	Attempt     int64
-	Instance    *string
-	TokenHash   *string
+	ParkKind      *string
+	Tool          *string
+	Step          *string
+	StepHash      *string
+	Fingerprint   *string
+	ParkReason    *string
+	ParkGrantable bool
+	SpentUsd      float64
+	UsedSeconds   int64
+	ExpiresAt     *int64
+	Now           int64
+	ID            string
+	Attempt       int64
+	Instance      *string
+	TokenHash     *string
 }
 
 // running -> parked at the run's attempt, instance and token: a new round,
 // not prompted yet. The run's cost is cumulative (kept at its maximum); its
-// run time adds up.
+// run time adds up. park_grantable says whether the round may take a
+// whole-request approval.
 func (q *Queries) ParkPeerRequest(ctx context.Context, arg ParkPeerRequestParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, parkPeerRequest,
 		arg.ParkKind,
@@ -1350,6 +1411,7 @@ func (q *Queries) ParkPeerRequest(ctx context.Context, arg ParkPeerRequestParams
 		arg.StepHash,
 		arg.Fingerprint,
 		arg.ParkReason,
+		arg.ParkGrantable,
 		arg.SpentUsd,
 		arg.UsedSeconds,
 		arg.ExpiresAt,

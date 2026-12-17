@@ -68,6 +68,8 @@ func problem(err error) error {
 		return httpx.Forbidden("invalid_run_token", "run token is not valid for this request")
 	case errors.Is(err, ErrChildRequest):
 		return httpx.Forbidden("child_request", "a request sent by a run may not send requests")
+	case errors.Is(err, ErrGrantedRequest):
+		return httpx.Forbidden("granted_request", "a run of a request approved whole may not send requests")
 	case errors.Is(err, ErrSelfRequest):
 		return httpx.Forbidden("self_request", "a run may not send a request to its own host")
 	case errors.Is(err, ErrAlreadyTerminal):
@@ -313,7 +315,7 @@ func (s *Service) httpPark(r *http.Request, c Caller) (any, error) {
 	}
 	req, err := s.Park(r.Context(), c, ParkIn{
 		ID: b.RequestID, Instance: b.Instance, Token: b.RunToken, Attempt: b.Attempt, Kind: b.Kind,
-		Tool: b.Tool, Step: b.Step, StepHash: b.StepHash, Reason: b.Reason,
+		Tool: b.Tool, Step: b.Step, StepHash: b.StepHash, Reason: b.Reason, Grantable: b.Grantable,
 		SpentUSD: b.SpentUSD, UsedSeconds: b.UsedSeconds,
 	})
 	if err != nil {

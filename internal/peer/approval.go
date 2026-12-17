@@ -69,6 +69,11 @@ type Decision struct {
 	Round       int64
 	Fingerprint string
 	Approve     bool
+	// Scope is what an approval covers: "" or ScopeStep for the parked
+	// call once, ScopeRequest for the whole request (grant.go), which must
+	// name the request's Content hash.
+	Scope   Scope
+	Content string
 	// ExpiresAt is the decision's signed expiry; at or after it the
 	// decision is refused.
 	ExpiresAt time.Time
@@ -83,6 +88,8 @@ const (
 	RefusedNotParked DecisionRefused = "the request is not waiting for a decision"
 	RefusedStale     DecisionRefused = "the request is no longer at this round and fingerprint"
 	RefusedExpired   DecisionRefused = "the decision or the park has expired"
+	RefusedScope     DecisionRefused = "this park cannot be approved for the whole request"
+	RefusedContent   DecisionRefused = "the approval names other request content than the hub holds"
 )
 
 func (r DecisionRefused) Error() string { return "peer: decision refused: " + string(r) }
@@ -102,11 +109,18 @@ type DecideSpec struct {
 //
 // Approve moves parked to approved: a step park's step hash is the one call
 // the next run may make, and a limit park raises the allowance by
-// AllowanceUSD and AllowanceSeconds. Deny finishes
-// the request as denied with its result message.
+// AllowanceUSD and AllowanceSeconds. A whole-request approval also grants
+// the request. Deny finishes the request as denied with its result message.
 func (s *Service) ApplyDecision(ctx context.Context, d Decision) (Request, error) {
 	if d.RequestID == "" || len(d.RequestID) > maxID {
 		return Request{}, RefusedUnknown
+	}
+	switch d.Scope {
+	case "":
+		d.Scope = ScopeStep
+	case ScopeStep, ScopeRequest:
+	default:
+		return Request{}, RefusedScope
 	}
 	var r Request
 	err := s.publishing(func() (*Message, error) {
@@ -122,12 +136,26 @@ func (s *Service) ApplyDecision(ctx context.Context, d Decision) (Request, error
 	if err != nil {
 		return Request{}, err
 	}
-	s.log.Info("peer request decided", "request_id", r.ID, "approve", d.Approve, "round", d.Round, "kind", r.ParkKind)
+	s.log.Info("peer request decided", "request_id", r.ID, "approve", d.Approve, "scope", d.Scope, "round", d.Round, "kind", r.ParkKind)
 	s.changed(r.ID)
 	if r.State == ReqApproved {
 		s.pushQueued(ctx, r.Target)
 	}
 	return r, nil
+}
+
+// RequestContent returns request id's content hash (RequestContentHash),
+// which a whole-request approval's signed text names; ok is false for an
+// unknown request.
+func (s *Service) RequestContent(ctx context.Context, id string) (string, bool, error) {
+	if id == "" || len(id) > maxID {
+		return "", false, nil
+	}
+	r, ok, err := s.st.Request(ctx, id)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	return RequestContentHash(r), true, nil
 }
 
 // prompt sends parked request r's prompt and records its delivery.

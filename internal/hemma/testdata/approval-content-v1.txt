@@ -1,0 +1,6 @@
+hemma-request-v1
+request=req_01JC9Z4K7QH3
+sender=homeassistant
+host=homelab
+text=Kolla diskutrymmet på homelab och läs loggen för peer-tjänsten.
+Svara med det du hittar.

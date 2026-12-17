@@ -58,12 +58,21 @@ func (p phone) decide(t *testing.T, seq int64, request string, round int64, fp, 
 		Decision: decision, ExpiresAt: expires, KeyID: p.a.KeyID, Signature: base64.RawURLEncoding.EncodeToString(sig)}
 }
 
-// fakeHub is the peer service side: the enrolled approver and ApplyDecision.
+// fakeHub is the peer service side: the enrolled approver, the stored
+// requests' content hashes and ApplyDecision.
 type fakeHub struct {
 	mu       sync.Mutex
 	approver *peer.Approver
+	content  map[string]string // request id -> content hash
 	applied  []peer.Decision
 	refuse   error // ApplyDecision's answer
+}
+
+func (h *fakeHub) RequestContent(_ context.Context, id string) (string, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c, ok := h.content[id]
+	return c, ok, nil
 }
 
 func (h *fakeHub) Approver(context.Context) (peer.Approver, bool, error) {

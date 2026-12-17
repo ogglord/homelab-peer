@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the pure-Go "sqlite" driver
@@ -18,8 +19,15 @@ import (
 )
 
 // schemaVersion is PRAGMA user_version of a database this binary creates or
-// migrates to.
+// migrates to. It rises only for a change an older binary cannot run on
+// (migrate1to2 rebuilds a table to change its CHECKs). The additive steps in
+// db.Migrations come after it and do not raise it: an older binary at the
+// same version keeps working on a database a newer one moved forward, so
+// rolling the hub back needs no restore.
 const schemaVersion = 2
+
+// metaSchemaSteps is the meta key counting the db.Migrations steps applied.
+const metaSchemaSteps = "schema_steps"
 
 // Retention: terminal requests and their messages, and standalone status,
 // go after 90 days; message outcomes (the idempotency window) after 7.
@@ -60,6 +68,49 @@ func Open(ctx context.Context, path string) (*Store, error) {
 }
 
 func initSchema(ctx context.Context, sdb *sql.DB) error {
+	if err := initVersion(ctx, sdb); err != nil {
+		return err
+	}
+	return applySteps(ctx, sdb)
+}
+
+// applySteps applies the db.Migrations steps the database has not had, in
+// one transaction, and records their count.
+func applySteps(ctx context.Context, sdb *sql.DB) error {
+	tx, err := sdb.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := New(tx)
+	applied := 0
+	if raw, err := q.GetMeta(ctx, metaSchemaSteps); err == nil {
+		if applied, err = strconv.Atoi(raw); err != nil || applied < 0 {
+			return fmt.Errorf("meta %s is %q, not a step count", metaSchemaSteps, raw)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// A newer binary may have applied steps this one does not know: they
+	// are additive, so the database still serves this binary's queries.
+	steps := db.Migrations()
+	if applied >= len(steps) {
+		return nil
+	}
+	for i := applied; i < len(steps); i++ {
+		if _, err := tx.ExecContext(ctx, steps[i]); err != nil {
+			return fmt.Errorf("schema step %d: %w", i+1, err)
+		}
+	}
+	if err := q.SetMeta(ctx, SetMetaParams{Key: metaSchemaSteps, Value: strconv.Itoa(len(steps))}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// initVersion brings the database to schemaVersion: the schema on an empty
+// one, migrate1to2 on one at version 1.
+func initVersion(ctx context.Context, sdb *sql.DB) error {
 	var v int
 	if err := sdb.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
 		return err

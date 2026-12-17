@@ -49,6 +49,7 @@ type ParkRequest struct {
 	Step        string  `json:"step,omitempty"` // scrubbed
 	Hash        string  `json:"hash,omitempty"`
 	Reason      string  `json:"reason,omitempty"` // one line, at most 300 characters
+	Grantable   bool    `json:"grantable,omitempty"`
 	SpentUSD    float64 `json:"spent_usd,omitempty"`
 	UsedSeconds int64   `json:"used_seconds,omitempty"`
 }
@@ -161,7 +162,7 @@ func (o Outcome) ParkReport(ref RunRef) ParkRequest {
 	if o.Park.Kind == ParkLimit {
 		p.Kind = ParkLimit
 	} else {
-		p.Tool, p.Step, p.Hash = o.Park.Tool, o.Park.Step(), o.Park.Hash
+		p.Tool, p.Step, p.Hash, p.Grantable = o.Park.Tool, o.Park.Step(), o.Park.Hash, o.Park.Grantable
 	}
 	return p
 }
@@ -255,6 +256,7 @@ func (l *Launcher) Run(ctx context.Context, spec RunSpec) Outcome {
 		EnvApprovedStep+"="+env.ApprovedStep,
 		EnvRequestSender+"="+env.Sender,
 		EnvRequestParent+"="+env.Parent,
+		EnvRequestGranted+"="+env.grantedFlag(),
 	)
 	if l.observe {
 		cmd.Env = append(cmd.Env, EnvParkObserve+"=1")

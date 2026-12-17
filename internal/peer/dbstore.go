@@ -301,7 +301,7 @@ func (d dbStore) ParkRequest(ctx context.Context, p ParkSpec) (Request, bool, er
 			return nil
 		}
 		params := store.ParkPeerRequestParams{
-			ParkKind: optional(string(p.Kind)), ParkReason: optional(p.Reason),
+			ParkKind: optional(string(p.Kind)), ParkReason: optional(p.Reason), ParkGrantable: p.Grantable,
 			SpentUsd: p.SpentUSD, UsedSeconds: p.UsedSeconds, ExpiresAt: msp(p.ExpiresAt), Now: p.Now.UnixMilli(),
 			ID: p.ID, Attempt: p.Attempt, Instance: &p.Instance, TokenHash: &p.TokenHash,
 		}
@@ -485,7 +485,9 @@ func (d dbStore) MarkNotified(ctx context.Context, id string, round int64, promp
 // DecideRequest is a decision's compare-and-set, in one transaction: refuse
 // it unless the request is parked at the decision's round and fingerprint
 // and its park has not expired, then approve (raising a limit park's
-// allowance) or deny it.
+// allowance) or deny it. A whole-request approval is refused unless the
+// round offers it (WholeRequestOffered) and names the request's content
+// hash; it then grants the request in the same transaction.
 func (d dbStore) DecideRequest(ctx context.Context, ds DecideSpec) (Request, *Message, error) {
 	var out Request
 	var msg *Message
@@ -507,6 +509,12 @@ func (d dbStore) DecideRequest(ctx context.Context, ds DecideSpec) (Request, *Me
 			return nil
 		case !ds.Now.Before(r.ExpiresAt):
 			refused = RefusedExpired
+			return nil
+		case ds.Scope == ScopeRequest && (!ds.Approve || !WholeRequestOffered(r)):
+			refused = RefusedScope
+			return nil
+		case ds.Scope == ScopeRequest && ds.Content != RequestContentHash(r):
+			refused = RefusedContent
 			return nil
 		}
 		if !ds.Approve {
@@ -533,6 +541,14 @@ func (d dbStore) DecideRequest(ctx context.Context, ds DecideSpec) (Request, *Me
 		}
 		if won != 1 {
 			return errors.New("peer: approve lost its own transaction")
+		}
+		if ds.Scope == ScopeRequest {
+			if won, err = q.GrantPeerRequest(ctx, store.GrantPeerRequestParams{ID: r.ID, Round: r.ApprovalCycles}); err != nil {
+				return err
+			}
+			if won != 1 {
+				return errors.New("peer: grant lost its own transaction")
+			}
 		}
 		out, _, err = getRequest(ctx, q, r.ID)
 		return err
@@ -576,6 +592,9 @@ func (d dbStore) SetApprover(ctx context.Context, a *Approver, now time.Time) ([
 			err = q.DeleteMeta(ctx, metaApprover)
 		}
 		if err != nil {
+			return err
+		}
+		if _, err := q.ClearPeerRequestGrants(ctx); err != nil {
 			return err
 		}
 		rows, err := q.ListParkedPeerRequests(ctx)
@@ -654,7 +673,15 @@ func requestFrom(r store.PeerRequest) Request {
 		CreatedAt: time.UnixMilli(r.CreatedAt), UpdatedAt: time.UnixMilli(r.UpdatedAt),
 		ParkKind: ParkKind(deref(r.ParkKind)), Fingerprint: deref(r.Fingerprint), ParkReason: deref(r.ParkReason),
 		SpentUSD: r.SpentUsd, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUsd, AllowanceSeconds: r.AllowanceSeconds,
+		ParkGrantable: r.ParkGrantable, GrantedRound: deref64(r.GrantedRound),
 	}
+}
+
+func deref64(p *int64) int64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 func requestsFrom(rows []store.PeerRequest) []Request {

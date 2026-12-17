@@ -273,6 +273,7 @@ type Request struct {
 	ClaimedAt        *time.Time `json:"claimed_at"`
 	ExpiresAt        *time.Time `json:"expires_at"`
 	NotifiedAt       *time.Time `json:"notified_at"`
+	Granted          bool       `json:"granted"` // whole request approved; older hubs never send it
 }
 
 // Request states the client acts on (PeerRequestState).
@@ -345,6 +346,7 @@ type ParkPost struct {
 	Reason      string  `json:"reason,omitempty"`
 	SpentUSD    float64 `json:"spent_usd"`
 	UsedSeconds int64   `json:"used_seconds"`
+	Grantable   bool    `json:"grantable,omitempty"` // the untrusted-sender rule parked it; older hubs ignore it
 }
 
 // Park records a run's blocked step, or its reaching the allowance, and
@@ -464,6 +466,7 @@ func (a runAPI) Park(ctx context.Context, r ParkRequest) error {
 		RequestID: r.RequestID, Attempt: int64(r.Attempt), Instance: r.Instance, RunToken: r.Token, Kind: r.Kind,
 		Tool: r.Tool, Step: r.Step, StepHash: strings.TrimPrefix(r.Hash, stepHashPrefix),
 		Reason: truncRunes(r.Reason, maxParkReason), SpentUSD: r.SpentUSD, UsedSeconds: r.UsedSeconds,
+		Grantable: r.Grantable && r.Kind != ParkLimit,
 	})
 	return err
 }

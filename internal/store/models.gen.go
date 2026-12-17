@@ -72,4 +72,6 @@ type PeerRequest struct {
 	AllowanceSeconds int64
 	PromptID         *string
 	Repo             *string
+	ParkGrantable    bool
+	GrantedRound     *int64
 }

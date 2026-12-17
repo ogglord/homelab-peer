@@ -11,9 +11,12 @@ that need a human wait for a signed approval from the operator's phone.
   port 7790 of that node. Callers are identified by WhoIs and a tailnet
   capability (`docs/peer-hub-tailnet-identity.md`). Requests park for a
   signed approval from the enrolled phone through Hemma, a Home Assistant
-  add-on that pushes to the phone. Its state is one SQLite file
-  (`/var/lib/peer-hub/peer.db`, schema `db/schema.sql`); requests and
-  messages are kept 90 days, message outcomes 7.
+  add-on that pushes to the phone. For a request from Home Assistant the
+  phone may approve the whole request with one tap instead of each step
+  (`docs/whole-request-approval.md`). Its state is one SQLite file
+  (`/var/lib/peer-hub/peer.db`, schema `db/schema.sql` plus the steps in
+  `db/migrations`); requests and messages are kept 90 days, message
+  outcomes 7.
 - **Page** (`internal/web`): `https://peer.<domain>`, behind Pocket ID.
 - **CLI** (`peer`, `cmd/peer`): send requests and status, wait, inbox, and
   the listener that runs the requests pushed to its host as headless Claude

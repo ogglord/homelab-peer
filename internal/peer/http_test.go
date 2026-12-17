@@ -332,6 +332,10 @@ func TestWireMembersMatchTheOldAPI(t *testing.T) {
 			t.Errorf("%s members\n got %s\nwant %s", name, got, tc.want)
 		}
 	}
+	// A whole-request grant adds one member, only when there is one.
+	if got := keys(requestOut(Request{ID: "r", GrantedRound: 1})); !strings.Contains(got, ",granted,") {
+		t.Errorf("granted request members: %s", got)
+	}
 	// Lists are never null: older clients range over them.
 	raw, _ := json.Marshal(requestOut(Request{ID: "r"}))
 	if !bytes.Contains(raw, []byte(`"secret_names":[]`)) || !bytes.Contains(raw, []byte(`"result_secrets":[]`)) {

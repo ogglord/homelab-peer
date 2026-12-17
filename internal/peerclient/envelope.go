@@ -23,6 +23,18 @@ type Envelope struct {
 	// LimitApproved: the operator extended the request's allowance after a
 	// limit park.
 	LimitApproved bool
+	// Granted: the operator approved the whole request
+	// (docs/whole-request-approval.md); the run's hook then lets the
+	// classifier judge its calls instead of parking each one.
+	Granted bool
+}
+
+// grantedFlag is EnvRequestGranted's value.
+func (e Envelope) grantedFlag() string {
+	if e.Granted {
+		return "1"
+	}
+	return ""
 }
 
 // ResumePrompt is the user turn that resumes a request's session.
@@ -55,6 +67,10 @@ func (e Envelope) SystemPrompt() string {
 	w("Run these exactly as shown (the `peer` command first, no prefixes):\n\n")
 	w("- Progress for the sender: `peer send status --target %s --request %s --phase progress '<text>'`\n", e.Sender, e.RequestID)
 	w("- Your final answer is the structured output: outcome done or failed, a short summary, and the actions you completed. Do not call `peer result`; the listener reports it.\n")
+	if e.Granted {
+		w("\n## Whole request approved\n\n")
+		w("The operator read this request and approved all of it. Steps outside the allowed set are checked by the classifier as for any other sender and no longer wait for the operator one by one. A step the classifier blocks still waits for the operator, and a call that is blocked outright stays blocked. It never covers sending a request to another host: the hub refuses that, so do without it.\n")
+	}
 	if e.ApprovedStep != "" {
 		w("\n## Approved step\n\n")
 		w("The run parked on a step and the operator approved it (hash %s). You may make exactly that call once:\n\n    %s\n\n", e.ApprovedStep, e.ApprovedStepText)

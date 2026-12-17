@@ -464,7 +464,7 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 	ref := RunRef{RequestID: req.ID, Attempt: int(req.Attempt), Instance: r.instance, Token: claim.RunToken}
 	log.Info("claimed", "attempt", ref.Attempt, "remaining_usd", claim.RemainingUSD, "remaining_seconds", claim.RemainingSeconds)
 
-	env := Envelope{RequestID: req.ID, Sender: req.Sender}
+	env := Envelope{RequestID: req.ID, Sender: req.Sender, Granted: req.Granted}
 	if req.ParentID != nil {
 		env.Parent = *req.ParentID
 	}

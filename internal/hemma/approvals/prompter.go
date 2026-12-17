@@ -64,6 +64,11 @@ func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, erro
 		Signer:    hemma.Signer{KeyID: a.KeyID, PublicKey: a.PublicKey, Name: a.Name},
 	}
 	pr.URL = p.URL
+	if peer.WholeRequestOffered(r) {
+		// The text went out uncut (WholeRequestOffered bounds it), so the
+		// phone hashes what the hub hashes.
+		pr.Scopes = []string{hemma.ScopeStep, hemma.ScopeRequest}
+	}
 	return p.Client.PostApproval(ctx, pr)
 }
 

@@ -24,7 +24,8 @@ package peer
 //	                                                               before receipt - LeaseGrace)
 //	running                      failed     silent host (ticker)   finishTx (attempt, instance)
 //	running                      failed     sweep (timeout)        finishTx (attempt, instance, due)
-//	parked                       approved   approve decision       ApprovePeerRequest (round, fingerprint)
+//	parked                       approved   approve decision       ApprovePeerRequest (round, fingerprint);
+//	                                                               a whole-request one also GrantPeerRequest
 //	parked                       denied     deny decision          finishTx, same tx as the round check
 //	waiting, delivered, parked,  expired    sweep                  finishTx (due)
 //	approved
@@ -150,6 +151,7 @@ var (
 	ErrRunToken        = errors.New("peer: run token is not valid for this request")
 	ErrChildRequest    = errors.New("peer: a request sent by a run may not send requests")
 	ErrSelfRequest     = errors.New("peer: a run may not send a request to its own host")
+	ErrGrantedRequest  = errors.New("peer: a run of a request approved whole may not send requests")
 	ErrAlreadyTerminal = errors.New("peer: request has already finished")
 )
 
@@ -183,12 +185,20 @@ type Request struct {
 	ParkKind    ParkKind
 	Fingerprint string
 	ParkReason  string
+	// ParkGrantable: the current or last park may take a whole-request
+	// approval. GrantedRound is the round whose approval granted the whole
+	// request, 0 for none (grant.go).
+	ParkGrantable bool
+	GrantedRound  int64
 	// Limits: what the runs spent and used, against the allowance.
 	SpentUSD         float64
 	UsedSeconds      int64
 	AllowanceUSD     float64
 	AllowanceSeconds int64
 }
+
+// Granted reports a whole-request approval.
+func (r Request) Granted() bool { return r.GrantedRound > 0 }
 
 // RemainingUSD is the cost allowance left, at least 0.
 func (r Request) RemainingUSD() float64 { return max(r.AllowanceUSD-r.SpentUSD, 0) }
@@ -215,6 +225,7 @@ type ParkSpec struct {
 	Kind                 ParkKind
 	Tool, Step, StepHash string
 	Reason               string
+	Grantable            bool
 	SpentUSD             float64
 	UsedSeconds          int64
 	Now, ExpiresAt       time.Time
@@ -354,12 +365,15 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 }
 
 // runRequestParent checks that run r may send a request to target and
-// returns the new request's parent: only a run of a request no run sent,
-// and never to the run's own host.
+// returns the new request's parent: only a run of a request no run sent
+// and not approved whole (a grant never reaches another request), and
+// never to the run's own host.
 func runRequestParent(r Request, target string) (string, error) {
 	switch {
 	case r.ParentID != "":
 		return "", ErrChildRequest
+	case r.Granted():
+		return "", ErrGrantedRequest
 	case target == r.Target:
 		return "", ErrSelfRequest
 	}
@@ -423,6 +437,9 @@ type ParkIn struct {
 	Reason               string
 	SpentUSD             float64
 	UsedSeconds          int64
+	// Grantable: the listener's untrusted-sender rule parked this step,
+	// so a whole-request approval would change what later steps do.
+	Grantable bool
 }
 
 // validUsage checks a run's reported cost and time.
@@ -452,8 +469,8 @@ func (s *Service) Park(ctx context.Context, c Caller, in ParkIn) (Request, error
 		return Request{}, invalid("tool must be 1 to 128 characters")
 	case in.Kind == ParkStep && in.Step == "":
 		return Request{}, invalid("a step park needs its step")
-	case in.Kind == ParkLimit && (in.Tool != "" || in.Step != "" || in.StepHash != ""):
-		return Request{}, invalid("a limit park carries no tool, step or step_hash")
+	case in.Kind == ParkLimit && (in.Tool != "" || in.Step != "" || in.StepHash != "" || in.Grantable):
+		return Request{}, invalid("a limit park carries no tool, step, step_hash or grantable")
 	case utf8.RuneCountInString(in.Step) > maxStep:
 		return Request{}, invalid("step must be at most 8192 characters")
 	case utf8.RuneCountInString(in.Reason) > maxParkReason:
@@ -478,7 +495,7 @@ func (s *Service) Park(ctx context.Context, c Caller, in ParkIn) (Request, error
 			Kind: in.Kind, Tool: in.Tool, Step: step, StepHash: stepHash,
 			Reason:   bounded(in.Reason, maxParkReason),
 			SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds,
-			Now: now, ExpiresAt: now.Add(QueueTTL),
+			Now: now, ExpiresAt: now.Add(QueueTTL), Grantable: in.Grantable,
 		})
 		return nil, err
 	})

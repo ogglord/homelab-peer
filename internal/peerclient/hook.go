@@ -409,6 +409,33 @@ func commandWords(cmd string) []string {
 	})
 }
 
+// sendsRequest reports a call that may send a peer request: a Bash command
+// with a word naming the peer CLI (peer, or a path ending in /peer) and,
+// after it, the words send and then request, in any part of the command.
+// It errs towards true: a command it cannot read counts. It only gives a
+// granted run a clear answer early: the hub refuses a request from a
+// granted run's token whatever form the call takes.
+func sendsRequest(tool string, input json.RawMessage) bool {
+	if tool != "Bash" {
+		return false
+	}
+	cmd, ok := bashCommand(input)
+	if !ok {
+		return true
+	}
+	words := commandWords(cmd)
+	for i, w := range words {
+		if w != "peer" && !strings.HasSuffix(w, "/peer") {
+			continue
+		}
+		rest := words[i+1:]
+		if j := slices.Index(rest, "send"); j >= 0 && slices.Contains(rest[j+1:], "request") {
+			return true
+		}
+	}
+	return false
+}
+
 // containsWords reports whether seq appears as consecutive words in words.
 func containsWords(words, seq []string) bool {
 	for i := 0; i+len(seq) <= len(words); i++ {
@@ -432,6 +459,11 @@ const (
 	// EnvRequestSender is the host that sent the run's request; a request
 	// from UntrustedSender parks on every call outside the allow list.
 	EnvRequestSender = "PEER_REQUEST_SENDER"
+	// EnvRequestGranted is "1" when the operator approved the run's whole
+	// request (docs/whole-request-approval.md): the untrusted-sender rule
+	// then no longer parks its calls, and the classifier judges them as
+	// for any other sender.
+	EnvRequestGranted = "PEER_REQUEST_GRANTED"
 	// EnvRequestParent is the request whose run sent this run's request,
 	// empty for a top-level request; a child run may not send requests.
 	EnvRequestParent = "PEER_REQUEST_PARENT"
@@ -465,6 +497,9 @@ type ParkRecord struct {
 	Hash   string          `json:"hash,omitempty"`
 	Reason string          `json:"reason,omitempty"` // the classifier's, one line
 	At     time.Time       `json:"at"`
+	// Grantable: the untrusted-sender rule parked this step, so approving
+	// the whole request would change what later steps do.
+	Grantable bool `json:"grantable,omitempty"`
 }
 
 // DeniedFile is where the canary's PermissionDenied hook records (observe
@@ -553,7 +588,12 @@ func (d Decision) Emit(stdout, stderr io.Writer) int {
 //  3. a call the allow list permits is allowed;
 //  4. in a request UntrustedSender sent, any other call is parked: recorded
 //     to the park file (the first park wins), reported to the hub when hub
-//     is set, and denied;
+//     is set, and denied. The park is grantable unless the call may send a
+//     peer request (sendsRequest). Once the operator approved the whole
+//     request (EnvRequestGranted), the hook gives no decision instead (5),
+//     except that a call that may send a peer request is denied: a grant
+//     never reaches another request, and the hub refuses a granted run's
+//     request anyway;
 //  5. otherwise the hook gives no decision, and auto mode's classifier
 //     judges the call under the host's policy (a block parks through
 //     ParkDenied).
@@ -587,8 +627,16 @@ func Park(ctx context.Context, stdin io.Reader, env func(string) string, hub Hub
 	if env(EnvRequestSender) != UntrustedSender {
 		return Decision{}
 	}
+	sends := sendsRequest(call.ToolName, call.ToolInput)
+	if env(EnvRequestGranted) == "1" {
+		if sends {
+			return deny("The operator approved this request as a whole, which never covers sending a request to another host: the hub refuses it. Do without it: do not retry it or a variant of it; finish another way, or say in your result that the operator should send it.")
+		}
+		return Decision{}
+	}
 
 	rec, _ := newParkRecord(env, call)
+	rec.Grantable = !sends
 	if rec.tooLong() {
 		return deny(fmt.Sprintf("This call is too long to park for operator approval (over %d characters as text). Split it into smaller calls and make those instead.", maxStepRunes))
 	}
@@ -683,7 +731,7 @@ func recordAndReport(ctx context.Context, env func(string) string, hub HubRunAPI
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	ref, _ := RunRefFromEnv(env)
-	p := ParkRequest{RunRef: ref, Kind: ParkStep, Tool: rec.Tool, Step: rec.Step(), Hash: rec.Hash, Reason: rec.Reason}
+	p := ParkRequest{RunRef: ref, Kind: ParkStep, Tool: rec.Tool, Step: rec.Step(), Hash: rec.Hash, Reason: rec.Reason, Grantable: rec.Grantable}
 	if err := hub.Park(rctx, p); err != nil {
 		fmt.Fprintln(os.Stderr, "peer park: reporting to the hub:", err)
 	}

@@ -1,0 +1,15 @@
+{
+  "request": "req_01JC9Z4K7QH3",
+  "round": 2,
+  "step": "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c",
+  "scope": "request",
+  "sender": "homeassistant",
+  "host": "homelab",
+  "text": "Kolla diskutrymmet på homelab och läs loggen för peer-tjänsten.\nSvara med det du hittar.",
+  "content": "b00d4fba4cd73eff8e93d51b4597a61445e225ed731f081197d5e3e88066267d",
+  "decision": "approve",
+  "expires": 1762878600,
+  "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyo4l3ikqhdIt_wywZVrqkv1lAuiGBzG0jnzKBLVwk9D-L6Yi1my1Fy7CNTkKAHehHPb47MKx_-grrdcIZCvhfg",
+  "key_id": "71643f391d099ec679d8c407b734e7f59ab5aa091ced0c919ad06795e729a9c4",
+  "signature": "MEQCIHYeKV1N_XCwMC0LnSY4QaxWnU61f_uURbRlI8DeZgqlAiBw0rZp-6UsaaEsa_fIowCvKjNOGT9n3cPP1fm9kdKSgA"
+}

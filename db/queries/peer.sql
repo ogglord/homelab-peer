@@ -131,12 +131,14 @@ WHERE peer_requests.id = sqlc.arg(id) AND peer_requests.target = sqlc.arg(target
 
 -- running -> parked at the run's attempt, instance and token: a new round,
 -- not prompted yet. The run's cost is cumulative (kept at its maximum); its
--- run time adds up.
+-- run time adds up. park_grantable says whether the round may take a
+-- whole-request approval.
 -- name: ParkPeerRequest :execrows
 UPDATE peer_requests
 SET state = 'parked', approval_cycles = approval_cycles + 1, park_kind = sqlc.arg(park_kind),
     tool = sqlc.narg(tool), step = sqlc.narg(step), step_hash = sqlc.narg(step_hash),
     fingerprint = sqlc.narg(fingerprint), park_reason = sqlc.narg(park_reason),
+    park_grantable = sqlc.arg(park_grantable),
     spent_usd = MAX(spent_usd, CAST(sqlc.arg(spent_usd) AS REAL)), used_seconds = used_seconds + sqlc.arg(used_seconds),
     expires_at = sqlc.arg(expires_at), updated_at = sqlc.arg(now), notified_at = NULL, prompt_id = NULL
 WHERE id = sqlc.arg(id) AND state = 'running' AND attempt = sqlc.arg(attempt) AND instance = sqlc.arg(instance)
@@ -191,6 +193,19 @@ UPDATE peer_requests
 SET state = 'approved', expires_at = sqlc.arg(expires_at), updated_at = sqlc.arg(now),
     allowance_usd = allowance_usd + sqlc.arg(add_usd), allowance_seconds = allowance_seconds + sqlc.arg(add_seconds)
 WHERE id = sqlc.arg(id) AND state = 'parked' AND approval_cycles = sqlc.arg(round) AND fingerprint = sqlc.arg(fingerprint);
+
+-- A whole-request approval, in the transaction that approved its round:
+-- the request is granted from that round on (docs/whole-request-approval.md).
+-- name: GrantPeerRequest :execrows
+UPDATE peer_requests SET granted_round = approval_cycles
+WHERE id = sqlc.arg(id) AND state = 'approved' AND approval_cycles = sqlc.arg(round)
+  AND park_grantable AND granted_round IS NULL;
+
+-- An approver change clears every grant of a request not ended: the phone
+-- that signed it no longer decides.
+-- name: ClearPeerRequestGrants :execrows
+UPDATE peer_requests SET granted_round = NULL
+WHERE granted_round IS NOT NULL AND expires_at IS NOT NULL;
 
 -- Every parked request: an approver change moves each to a new round.
 -- name: ListParkedPeerRequests :many

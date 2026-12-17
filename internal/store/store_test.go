@@ -3,9 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
+
+	"github.com/ogglord/homelab-peer/db"
 )
 
 // A fresh file gets the schema once; opening it again keeps its rows, and a
@@ -226,5 +230,74 @@ VALUES ('child-1', 'homelab', 'homeassistant', 'child task', 'waiting', 9000, 'p
 		State: "cancelled", ExpiresAt: nil, CreatedAt: 3000, UpdatedAt: 3000,
 	}); err != nil {
 		t.Fatalf("insert v2 cancelled+repo row: %v", err)
+	}
+}
+
+// A database at schemaVersion without the additive steps (as deployed
+// before db/migrations) gets them on open, keeping its rows; the new
+// columns take their defaults and user_version stays, so an older binary at
+// that version still opens it (a rollback). One a newer binary moved
+// further on opens too.
+func TestOpenAppliesAdditiveSteps(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	p := filepath.Join(t.TempDir(), "peer.db")
+	raw, err := sql.Open("sqlite", "file:"+p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		db.Schema,
+		fmt.Sprintf("PRAGMA user_version = %d", schemaVersion),
+		`INSERT INTO peer_requests (id, sender, target, text, state, expires_at, created_at, updated_at)
+		 VALUES ('r1', 'homeassistant', 'homelab', 't', 'waiting', 9999999999999, 1, 1)`,
+	} {
+		if _, err := raw.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw.Close()
+
+	s, err := Open(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != schemaVersion {
+		t.Fatalf("user_version %d (%v), want %d", v, err, schemaVersion)
+	}
+	want := strconv.Itoa(len(db.Migrations()))
+	if got, ok, err := s.Meta(ctx, metaSchemaSteps); err != nil || !ok || got != want || want == "0" {
+		t.Fatalf("schema_steps %q %v %v, want %s", got, ok, err, want)
+	}
+	r, err := s.Queries().GetPeerRequest(ctx, "r1")
+	if err != nil || r.Text != "t" || r.ParkGrantable || r.GrantedRound != nil {
+		t.Fatalf("row after the steps: %+v %v", r, err)
+	}
+	// Reopening applies nothing again; a newer binary's count is kept.
+	if err := s.SetMeta(ctx, metaSchemaSteps, "99"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(ctx, p); err != nil {
+		t.Fatalf("a database with more steps than this binary knows: %v", err)
+	}
+	defer s.Close()
+	if got, _, _ := s.Meta(ctx, metaSchemaSteps); got != "99" {
+		t.Fatalf("schema_steps %q after reopening, want 99 kept", got)
+	}
+}
+
+// A fresh database, and one migrated from version 1, get every step.
+func TestOpenFreshHasEveryStep(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "peer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, _, _ := s.Meta(ctx, metaSchemaSteps); got != strconv.Itoa(len(db.Migrations())) {
+		t.Fatalf("schema_steps %q", got)
 	}
 }

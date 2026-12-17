@@ -43,6 +43,32 @@ func SignedText(request string, round int64, fingerprint, decision string, expir
 	}, "\n")
 }
 
+// Scopes of an approve decision (docs/whole-request-approval.md in
+// homelab-peer): the parked step once, or the whole request.
+const (
+	ScopeStep    = "step"
+	ScopeRequest = "request"
+)
+
+// SignedTextRequest is the exact text a phone signs to approve round of
+// request for the whole request: the parked step (fingerprint) once, and
+// the rest of the request whose content hash (peer.RequestContentHash) is
+// content. Its first line differs from SignedText's, so neither signature
+// verifies as the other. There is no deny form: a deny is always signed
+// with SignedText.
+func SignedTextRequest(request string, round int64, fingerprint, content string, expires int64) string {
+	return strings.Join([]string{
+		"hemma-approval-v2",
+		"request=" + request,
+		"round=" + strconv.FormatInt(round, 10),
+		"step=" + fingerprint,
+		"scope=" + ScopeRequest,
+		"content=" + content,
+		"decision=" + DecisionApprove,
+		"expires=" + strconv.FormatInt(expires, 10),
+	}, "\n")
+}
+
 // DecodeB64URL decodes unpadded base64url strictly: only [A-Za-z0-9_-], no
 // padding, no whitespace (Go's decoder skips \r and \n on its own), and no
 // stray bits.

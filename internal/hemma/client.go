@@ -171,6 +171,9 @@ type Prompt struct {
 	ExpiresAt   int64  `json:"expires_at"`
 	Signer      Signer `json:"signer"`
 	URL         string `json:"url,omitempty"`
+	// Scopes are the approvals the phone may offer: absent (the step only)
+	// or [ScopeStep, ScopeRequest]. Older Hemma hubs drop it.
+	Scopes []string `json:"scopes,omitempty"`
 }
 
 // PostApproval sends p and returns the hub's approval id. The hub answers
@@ -217,6 +220,9 @@ type Decision struct {
 	Signature   string `json:"signature"`
 	DeviceName  string `json:"device_name"`
 	DecidedAt   int64  `json:"decided_at"`
+	// Scope is what an approve covers: "" or ScopeStep (signed with
+	// SignedText), or ScopeRequest (signed with SignedTextRequest).
+	Scope string `json:"scope,omitempty"`
 }
 
 // Decisions is one answer of the decisions poll.

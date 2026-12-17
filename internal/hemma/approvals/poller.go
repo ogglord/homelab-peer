@@ -43,11 +43,14 @@ const (
 	noteNotEnrolled  = "signed by a phone that is not enrolled"
 	noteBadSignature = "the signature does not verify"
 	noteBadDecision  = "unknown decision"
+	noteBadScope     = "unknown scope, or a whole-request deny"
 )
 
-// Hub is the peer service: the enrolled phone and the decision it applies.
+// Hub is the peer service: the enrolled phone, the content hash a
+// whole-request approval signs, and the decision it applies.
 type Hub interface {
 	Approvers
+	RequestContent(ctx context.Context, id string) (string, bool, error)
 	ApplyDecision(ctx context.Context, d peer.Decision) (peer.Request, error)
 }
 
@@ -171,10 +174,33 @@ func (p *Poller) decide(ctx context.Context, d hemma.Decision) (state, note stri
 	case d.Decision != hemma.DecisionApprove && d.Decision != hemma.DecisionDeny:
 		return hemma.StateRefused, noteBadDecision, nil
 	}
-	if hemma.Verify(a.PublicKey, hemma.SignedText(d.Request, d.Round, d.Fingerprint, d.Decision, d.ExpiresAt), d.Signature) != nil {
+	// The signed text: a whole-request approval names the content hash of
+	// the request as this hub stores it, never a value from the decision,
+	// so a phone shown other text signs a text that does not verify.
+	scope, content := peer.ScopeStep, ""
+	signed := hemma.SignedText(d.Request, d.Round, d.Fingerprint, d.Decision, d.ExpiresAt)
+	switch d.Scope {
+	case "", hemma.ScopeStep:
+	case hemma.ScopeRequest:
+		if d.Decision != hemma.DecisionApprove {
+			return hemma.StateRefused, noteBadScope, nil
+		}
+		c, ok, err := p.Hub.RequestContent(ctx, d.Request)
+		if err != nil {
+			return "", "", err
+		}
+		if !ok {
+			return hemma.StateRefused, string(peer.RefusedUnknown), nil
+		}
+		scope, content = peer.ScopeRequest, c
+		signed = hemma.SignedTextRequest(d.Request, d.Round, d.Fingerprint, content, d.ExpiresAt)
+	default:
+		return hemma.StateRefused, noteBadScope, nil
+	}
+	if hemma.Verify(a.PublicKey, signed, d.Signature) != nil {
 		return hemma.StateRefused, noteBadSignature, nil
 	}
-	key := appliedKey{d.Request, d.Round, d.Fingerprint}
+	key := appliedKey{d.Request, d.Round, d.Fingerprint, scopeKey(scope)}
 	applied, err := p.applied(ctx)
 	if err != nil {
 		return "", "", err
@@ -186,7 +212,8 @@ func (p *Poller) decide(ctx context.Context, d hemma.Decision) (state, note stri
 	}
 	_, err = p.Hub.ApplyDecision(ctx, peer.Decision{
 		RequestID: d.Request, Round: d.Round, Fingerprint: d.Fingerprint,
-		Approve: d.Decision == hemma.DecisionApprove, ExpiresAt: time.Unix(d.ExpiresAt, 0),
+		Approve: d.Decision == hemma.DecisionApprove, Scope: scope, Content: content,
+		ExpiresAt: time.Unix(d.ExpiresAt, 0),
 	})
 	var refused peer.DecisionRefused
 	if errors.As(err, &refused) {
@@ -205,11 +232,23 @@ func (p *Poller) decide(ctx context.Context, d hemma.Decision) (state, note stri
 	return hemma.StateApplied, "", nil
 }
 
-// appliedKey identifies one approval round: decisions are idempotent on it.
+// appliedKey identifies one decision on one approval round: decisions are
+// idempotent on it. Scope is empty for a step decision, so records written
+// before whole-request approval still match; a whole-request decision after
+// the round's step approval is not a replay and goes to the hub, which
+// refuses it as stale.
 type appliedKey struct {
 	Request     string `json:"request"`
 	Round       int64  `json:"round"`
 	Fingerprint string `json:"fingerprint"`
+	Scope       string `json:"scope,omitempty"`
+}
+
+func scopeKey(s peer.Scope) string {
+	if s == peer.ScopeRequest {
+		return string(s)
+	}
+	return ""
 }
 
 func (p *Poller) applied(ctx context.Context) ([]appliedKey, error) {

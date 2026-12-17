@@ -80,6 +80,7 @@ type parkBody struct {
 	StepHash    string   `json:"step_hash,omitempty"` // ignored: the hub hashes the step it stores
 	Tool        string   `json:"tool,omitempty"`
 	UsedSeconds int64    `json:"used_seconds,omitempty"`
+	Grantable   bool     `json:"grantable,omitempty"` // the untrusted-sender rule parked it (grant.go); older hubs ignore it
 }
 
 type resultPostBody struct {
@@ -147,6 +148,11 @@ type requestJSON struct {
 	UsedSeconds      int64        `json:"used_seconds"`
 	AllowanceUSD     float64      `json:"allowance_usd"`
 	AllowanceSeconds int64        `json:"allowance_seconds"`
+	// Granted: the request holds a whole-request approval
+	// (docs/whole-request-approval.md); a listener's runs of it then skip
+	// the untrusted-sender rule. Present only when true, so a request
+	// without one keeps the old API's members; older listeners ignore it.
+	Granted bool `json:"granted,omitempty"`
 }
 
 // requestFrameJSON is a pushed request (SSE event: request).
@@ -268,6 +274,7 @@ func requestOut(r Request) requestJSON {
 		NotifiedAt: timeOut(r.NotifiedAt), ParentID: optional(r.ParentID), Fingerprint: optional(r.Fingerprint),
 		ParkReason: optional(r.ParkReason), PromptID: optional(r.PromptID),
 		SpentUSD: r.SpentUSD, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUSD, AllowanceSeconds: r.AllowanceSeconds,
+		Granted: r.Granted(),
 	}
 	if r.ParkKind != "" {
 		k := r.ParkKind
