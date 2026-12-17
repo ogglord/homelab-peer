@@ -27,6 +27,9 @@ type step struct {
 	Input  json.RawMessage `json:"input,omitempty"`
 	Sleep  string          `json:"sleep,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"` // structured output; JSON null prints a result without one
+	// Error prints an error result with this text and no structured output,
+	// as claude does when the API refuses the call (a bad token).
+	Error string `json:"error,omitempty"`
 	// Classifier "block" makes auto mode's classifier block the call when
 	// it reaches it (neither a hook nor the allow list decided), with
 	// Reason; any other call reaching it is judged safe.
@@ -230,6 +233,8 @@ func Main(args []string) int {
 		case st.Sleep != "":
 			d, _ := time.ParseDuration(st.Sleep)
 			time.Sleep(d)
+		case st.Error != "":
+			result(map[string]any{"subtype": "success", "is_error": true, "result": st.Error})
 		case st.Result != nil:
 			out := map[string]any{"subtype": "success", "is_error": false, "result": "ok"}
 			// Like 2.1.312: the answer is a StructuredOutput tool call,

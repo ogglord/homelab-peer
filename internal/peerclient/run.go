@@ -380,6 +380,11 @@ func (l *Launcher) deriveState(parkFile, stopReason string, deadline time.Durati
 		if res.Subtype != "" && res.Subtype != "success" {
 			why += " (" + res.Subtype + ")"
 		}
+		// An error claude reports as its result (a rejected token, an API
+		// error) is the only trace of why: the run made no call.
+		if res.IsError && strings.TrimSpace(res.Result) != "" {
+			why += ": claude: " + oneLine(res.Result)
+		}
 		return fail(ReasonNoOutput, why)
 	}
 	if waitErr != nil {

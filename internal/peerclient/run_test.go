@@ -283,6 +283,17 @@ func TestRunNoStructuredOutput(t *testing.T) {
 	}
 }
 
+// An error claude reports as its result (here a rejected token) is named
+// in the failure, on one line.
+func TestRunErrorResultNamed(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, `{"error":"Invalid bearer token\n· Please run /login"}`)
+	o := h.run(t, "x")
+	if o.State != peerclient.RunFailed || !strings.Contains(o.Reason, "no structured output: claude: Invalid bearer token · Please run /login") {
+		t.Fatalf("outcome %+v", o)
+	}
+}
+
 // A run that reaches its deadline (the request's remaining time) gets
 // SIGINT, then the kill after grace, and parks with kind limit.
 func TestRunDeadlineParksLimit(t *testing.T) {
