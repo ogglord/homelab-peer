@@ -667,7 +667,7 @@ func ParkDenied(ctx context.Context, stdin io.Reader, env func(string) string, h
 		fmt.Fprintln(os.Stderr, "peer park --denied: the call is too long to park; the classifier's denial stands")
 		return nil
 	}
-	rec.Reason = oneLine(call.Reason)
+	rec.Reason = OneLine(call.Reason, maxParkReason)
 	parkFile := env(EnvParkFile)
 	if env(EnvParkObserve) == "1" && parkFile != "" {
 		parkFile = DeniedFile(parkFile)
@@ -742,10 +742,10 @@ func recordAndReport(ctx context.Context, env func(string) string, hub HubRunAPI
 	return won
 }
 
-// oneLine collapses s's whitespace runs, newlines included, to single spaces
-// and cuts it to the hub's reason limit.
-func oneLine(s string) string {
-	return truncRunes(strings.Join(strings.Fields(s), " "), maxParkReason)
+// OneLine collapses s's whitespace runs, newlines included, to single spaces
+// and cuts it to max runes.
+func OneLine(s string, max int) string {
+	return truncRunes(strings.Join(strings.Fields(s), " "), max)
 }
 
 func deny(reason string) Decision { return Decision{Permission: "deny", Reason: reason} }

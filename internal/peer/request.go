@@ -493,7 +493,7 @@ func (s *Service) Park(ctx context.Context, c Caller, in ParkIn) (Request, error
 		r, usageOnly, err = s.st.ParkRequest(ctx, ParkSpec{
 			ID: in.ID, Host: c.Host, Instance: in.Instance, Attempt: in.Attempt, TokenHash: hashToken(in.Token),
 			Kind: in.Kind, Tool: in.Tool, Step: step, StepHash: stepHash,
-			Reason:   bounded(in.Reason, maxParkReason),
+			Reason:   Bounded(in.Reason, maxParkReason),
 			SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds,
 			Now: now, ExpiresAt: now.Add(QueueTTL), Grantable: in.Grantable,
 		})

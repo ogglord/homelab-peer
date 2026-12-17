@@ -93,7 +93,7 @@ func ackedSeq(t *testing.T, h *hubtest.Hub, host string) (int64, string) {
 }
 
 func hubAcked(h *hubtest.Hub, host string) (int64, string, error) {
-	st, err := h.Service().Status(context.Background())
+	st, err := h.Service().Hub(context.Background())
 	if err != nil {
 		return 0, "", err
 	}

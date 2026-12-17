@@ -373,7 +373,7 @@ func (l *Launcher) deriveState(parkFile, stopReason string, deadline time.Durati
 		// An error claude reports as its result (a rejected token, an API
 		// error) is the only trace of why: the run made no call.
 		if res.IsError && strings.TrimSpace(res.Result) != "" {
-			why += ": claude: " + oneLine(res.Result)
+			why += ": claude: " + OneLine(res.Result, maxParkReason)
 		}
 		return fail(ReasonNoOutput, why)
 	}
@@ -395,7 +395,6 @@ const (
 	ReasonRunFailed     = "run_failed"
 	ReasonNoOutput      = "no_output"
 	ReasonInvalidOutput = "invalid_output"
-	ReasonTimeout       = "timeout"
 )
 
 func failed(code, reason, sessionID string) Outcome {

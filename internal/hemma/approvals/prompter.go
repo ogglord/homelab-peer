@@ -37,9 +37,7 @@ type Approvers interface {
 type Prompter struct {
 	Client    *hemma.Client
 	Approvers Approvers
-	// URL, when set, opens on the phone from the prompt.
-	URL string
-	Log *slog.Logger
+	Log       *slog.Logger
 }
 
 var _ peer.Prompter = (*Prompter)(nil)
@@ -59,11 +57,10 @@ func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, erro
 		Host: r.Target, Sender: r.Sender,
 		Text:      cut16(r.Text, maxText),
 		Step:      cut16(stepOf(r), maxStep),
-		Reason:    oneLine(r.ParkReason, maxReason),
+		Reason:    peer.Bounded(r.ParkReason, maxReason),
 		ExpiresAt: r.ExpiresAt.Unix(),
 		Signer:    hemma.Signer{KeyID: a.KeyID, PublicKey: a.PublicKey, Name: a.Name},
 	}
-	pr.URL = p.URL
 	if peer.WholeRequestOffered(r) {
 		// The text went out uncut (WholeRequestOffered bounds it), so the
 		// phone hashes what the hub hashes.
@@ -102,15 +99,6 @@ func stepOf(r peer.Request) string {
 		return r.Step
 	}
 	return r.Tool
-}
-
-// oneLine collapses whitespace to single spaces and cuts s to max runes.
-func oneLine(s string, max int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if rs := []rune(s); len(rs) > max {
-		return string(rs[:max-1]) + "…"
-	}
-	return s
 }
 
 // cut16 cuts s to at most max UTF-16 units, ending a cut text with "…".

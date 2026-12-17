@@ -197,8 +197,8 @@ func (s *Service) SweepApprovals(ctx context.Context, _ time.Time) error {
 	return nil
 }
 
-// bounded flattens s to one line and cuts it to max runes.
-func bounded(s string, max int) string {
+// Bounded flattens s to one line and cuts it to max runes.
+func Bounded(s string, max int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if utf8.RuneCountInString(s) <= max {
 		return s

@@ -623,7 +623,7 @@ func TestGateUnverifiedHelloFailsQueuedRequests(t *testing.T) {
 	h.claim(t, "r3", 0)
 	flagged := func() bool {
 		t.Helper()
-		st, err := h.svc.Status(ctx)
+		st, err := h.svc.Hub(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -163,15 +163,6 @@ const (
 	StateError        HubState = "error"
 )
 
-// HubStatus is the operator view of the hub.
-type HubStatus struct {
-	State  HubState
-	Detail string
-	Node   string
-	IPs    []string
-	Hosts  []Host
-}
-
 // Config is the hub's behaviour.
 type Config struct {
 	// Hostname is the hub's tailnet node name (display only).
@@ -245,30 +236,11 @@ func (s *Service) SetState(state HubState, detail string, ips []string) {
 	s.state = nodeState{State: state, Detail: detail, IPs: append([]string(nil), ips...)}
 }
 
-// nodeState is the part of HubStatus that SetState records.
+// nodeState is the tailnet node's state that SetState records.
 type nodeState struct {
 	State  HubState
 	Detail string
 	IPs    []string
-}
-
-// Status is the operator view: node state and every known host.
-func (s *Service) Status(ctx context.Context) (HubStatus, error) {
-	hosts, err := s.st.Hosts(ctx)
-	if err != nil {
-		return HubStatus{}, err
-	}
-	for i := range hosts {
-		hosts[i].GateUnverified, hosts[i].Version = s.broker.hostInfo(hosts[i].Name)
-	}
-	s.stateMu.Lock()
-	ns := s.state
-	s.stateMu.Unlock()
-	st := HubStatus{State: ns.State, Detail: ns.Detail, Node: s.cfg.Hostname, IPs: ns.IPs, Hosts: hosts}
-	if st.IPs == nil {
-		st.IPs = []string{}
-	}
-	return st, nil
 }
 
 // PeerHost is a peer host as agents see it via GET /peer/hosts.

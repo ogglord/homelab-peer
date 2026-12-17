@@ -46,7 +46,6 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ogglord/homelab-peer/internal/peerclient"
 	"github.com/urfave/cli/v2"
@@ -778,7 +777,7 @@ func (e env) show(c *cli.Context) error {
 		if m.Phase != nil && *m.Phase != "" {
 			phase = " [" + *m.Phase + "]"
 		}
-		fmt.Fprintf(e.out, "  %s  %s%s from %s: %s\n", m.CreatedAt.Local().Format(time.DateTime), m.Kind, phase, m.Sender, oneLine(derefStr(m.Body), 120))
+		fmt.Fprintf(e.out, "  %s  %s%s from %s: %s\n", m.CreatedAt.Local().Format(time.DateTime), m.Kind, phase, m.Sender, peerclient.OneLine(derefStr(m.Body), 120))
 	}
 	if !r.UpdatedAt.Equal(r.CreatedAt) {
 		fmt.Fprintf(e.out, "  %s  state=%s\n", r.UpdatedAt.Local().Format(time.DateTime), r.State)
@@ -879,14 +878,6 @@ func sleepUntil(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func oneLine(s string, maxRunes int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	return string([]rune(s)[:maxRunes-1]) + "…"
-}
-
 // ── run side ────────────────────────────────────────────────────────────
 
 // park is the run's PreToolUse hook, or with --denied its PermissionDenied
@@ -981,7 +972,7 @@ func (e env) list(c *cli.Context) error {
 			snippet = *r.Reason
 		}
 		fmt.Fprintf(e.out, "%s %s %s->%s [%s] %s\n",
-			r.CreatedAt.Local().Format(time.DateTime), r.ID, r.Sender, r.Target, r.State, oneLine(snippet, 80))
+			r.CreatedAt.Local().Format(time.DateTime), r.ID, r.Sender, r.Target, r.State, peerclient.OneLine(snippet, 80))
 	}
 	return nil
 }

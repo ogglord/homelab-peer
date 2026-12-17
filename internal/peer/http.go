@@ -500,19 +500,27 @@ func AdminHandler(svc *Service, log *slog.Logger) http.Handler {
 // Hub is the hub's state with each host's version compared to the hub's,
 // for the operator: `peer-hub status` and the page.
 func (s *Service) Hub(ctx context.Context) (HubJSON, error) {
-	st, err := s.Status(ctx)
+	raw, err := s.st.Hosts(ctx)
 	if err != nil {
 		return HubJSON{}, err
 	}
-	hosts := make([]HostJSON, 0, len(st.Hosts))
-	for _, x := range st.Hosts {
+	hosts := make([]HostJSON, 0, len(raw))
+	for _, x := range raw {
+		gateUnverified, ver := s.broker.hostInfo(x.Name)
 		hosts = append(hosts, HostJSON{
 			Name: x.Name, Instance: x.Instance, InstanceStartedAt: x.InstanceStartedAt,
-			LastSeenAt: x.LastSeenAt, AckedSeq: x.AckedSeq, GateUnverified: x.GateUnverified,
-			Version: x.Version, VersionState: versionState(x.Version, s.cfg.Version),
+			LastSeenAt: x.LastSeenAt, AckedSeq: x.AckedSeq, GateUnverified: gateUnverified,
+			Version: ver, VersionState: versionState(ver, s.cfg.Version),
 		})
 	}
-	return HubJSON{State: st.State, Detail: st.Detail, Node: st.Node, Version: s.cfg.Version, IPs: st.IPs, Hosts: hosts}, nil
+	s.stateMu.Lock()
+	ns := s.state
+	s.stateMu.Unlock()
+	ips := ns.IPs
+	if ips == nil {
+		ips = []string{}
+	}
+	return HubJSON{State: ns.State, Detail: ns.Detail, Node: s.cfg.Hostname, Version: s.cfg.Version, IPs: ips, Hosts: hosts}, nil
 }
 
 // versionState compares a listener's reported build commit with the hub's:

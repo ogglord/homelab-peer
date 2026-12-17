@@ -26,7 +26,7 @@ func newPrompter(t *testing.T) (*Prompter, *hemmaHub, *fakeHub, phone) {
 	ph := newPhone(t, "Admin")
 	a := ph.a
 	fh := &fakeHub{approver: &a}
-	return &Prompter{Client: client, Approvers: fh, URL: "https://peer.example.com/"}, hh, fh, ph
+	return &Prompter{Client: client, Approvers: fh}, hh, fh, ph
 }
 
 func TestPromptBody(t *testing.T) {
@@ -45,7 +45,6 @@ func TestPromptBody(t *testing.T) {
 		"text": "Create a Mosquitto user for Frigate.", "step": "ha auth create --username frigate",
 		"reason": "creates a login on the broker", "expires_at": 1762878600,
 		"signer": map[string]any{"key_id": ph.a.KeyID, "public_key": ph.a.PublicKey, "name": "Admin"},
-		"url":    "https://peer.example.com/",
 	})
 	if string(got) != string(want) {
 		t.Fatalf("prompt\n%s\nwant\n%s", got, want)
@@ -58,7 +57,6 @@ func TestPromptBounds(t *testing.T) {
 	r := parkedStep()
 	r.Text = strings.Repeat("😀", 3000) // 6000 UTF-16 units
 	r.ParkReason = strings.Repeat("ord ", 200)
-	p.URL = ""
 	if _, err := p.SendPrompt(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}

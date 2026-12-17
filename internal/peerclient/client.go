@@ -81,12 +81,11 @@ const OutcomeStored = "stored"
 
 // Problem codes the client acts on.
 const (
-	CodeSuperseded      = "superseded"
-	CodeNoCapability    = "no_capability"
-	CodeBusy            = "busy"
-	CodeNotClaimable    = "not_claimable"
-	CodeNotRunning      = "not_running"
-	CodeRunTokenRequest = "run_token_request"
+	CodeSuperseded   = "superseded"
+	CodeNoCapability = "no_capability"
+	CodeBusy         = "busy"
+	CodeNotClaimable = "not_claimable"
+	CodeNotRunning   = "not_running"
 )
 
 // Accepted reports whether the hub took the message.
