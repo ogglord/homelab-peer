@@ -45,10 +45,12 @@ type sub struct {
 	err            error // why done closed; set before close
 }
 
-// item is one pushed frame: a stored message, or a request (req set).
+// item is one pushed frame: a stored message, a request (req set), or a
+// cancel signal (cancelID set).
 type item struct {
-	msg Message
-	req *Request
+	msg      Message
+	req      *Request
+	cancelID string
 }
 
 func newBroker(now func() time.Time) *broker {
@@ -108,6 +110,8 @@ func (b *broker) unsubscribe(s *sub) {
 func (b *broker) publish(m Message) { b.push(m.Target, item{msg: m}) }
 
 func (b *broker) publishRequest(r Request) { b.push(r.Target, item{req: &r}) }
+
+func (b *broker) publishCancel(host, requestID string) { b.push(host, item{cancelID: requestID}) }
 
 func (b *broker) push(host string, it item) {
 	b.mu.Lock()
@@ -224,7 +228,7 @@ func (sub *Subscription) Close() { sub.s.broker.unsubscribe(sub.sub) }
 // The live channel was attached before the replay read, so a message
 // committed meanwhile is on both; anything at or below the last emitted
 // sequence is dropped. The replay is plain reads, never a write transaction.
-func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emitRequest func(Request) error) error {
+func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emitRequest func(Request) error, emitCancel func(string) error) error {
 	defer sub.Close()
 	if hook := sub.s.afterSubscribe; hook != nil {
 		hook()
@@ -268,6 +272,14 @@ func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emit
 		case <-sub.sub.done:
 			return sub.sub.err
 		case it := <-sub.sub.ch:
+			if it.cancelID != "" {
+				if emitCancel != nil {
+					if err := emitCancel(it.cancelID); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			if it.req != nil {
 				if err := pushRequest(*it.req); err != nil {
 					return err

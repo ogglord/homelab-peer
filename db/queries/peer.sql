@@ -85,8 +85,8 @@ SELECT * FROM peer_message_outcomes ORDER BY created_at DESC, sender, id LIMIT ?
 
 -- A request as sent (waiting).
 -- name: InsertPeerRequest :exec
-INSERT INTO peer_requests (id, sender, target, text, state, expires_at, parent_id, created_at, updated_at)
-VALUES (sqlc.arg(id), sqlc.arg(sender), sqlc.arg(target), sqlc.arg(text), sqlc.arg(state),
+INSERT INTO peer_requests (id, sender, target, text, repo, state, expires_at, parent_id, created_at, updated_at)
+VALUES (sqlc.arg(id), sqlc.arg(sender), sqlc.arg(target), sqlc.arg(text), sqlc.narg(repo), sqlc.arg(state),
         sqlc.arg(expires_at), sqlc.narg(parent_id), sqlc.arg(created_at), sqlc.arg(updated_at));
 
 -- name: GetPeerRequest :one
@@ -179,7 +179,7 @@ SELECT * FROM peer_requests ORDER BY created_at DESC, id LIMIT ?;
 -- (parent_id restricts). Run until it deletes nothing to clear a chain.
 -- name: PrunePeerRequests :execrows
 DELETE FROM peer_requests
-WHERE peer_requests.state IN ('done', 'failed', 'denied', 'expired') AND peer_requests.updated_at < sqlc.arg(cutoff)
+WHERE peer_requests.state IN ('done', 'failed', 'denied', 'expired', 'cancelled') AND peer_requests.updated_at < sqlc.arg(cutoff)
   AND peer_requests.id NOT IN (SELECT c.parent_id FROM peer_requests c WHERE c.parent_id IS NOT NULL);
 
 -- parked -> approved is a decision's compare-and-set on the round and

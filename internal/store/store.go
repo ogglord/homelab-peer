@@ -17,9 +17,9 @@ import (
 	"github.com/ogglord/homelab-peer/db"
 )
 
-// schemaVersion is PRAGMA user_version of a database this binary created.
-// A database at another version is refused: there is no migration yet.
-const schemaVersion = 1
+// schemaVersion is PRAGMA user_version of a database this binary creates or
+// migrates to.
+const schemaVersion = 2
 
 // Retention: terminal requests and their messages, and standalone status,
 // go after 90 days; message outcomes (the idempotency window) after 7.
@@ -60,29 +60,141 @@ func Open(ctx context.Context, path string) (*Store, error) {
 }
 
 func initSchema(ctx context.Context, sdb *sql.DB) error {
-	tx, err := sdb.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	var v int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+	if err := sdb.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
 		return err
 	}
 	switch v {
 	case schemaVersion:
 		return nil
 	case 0:
+		tx, err := sdb.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, db.Schema); err != nil {
+			return fmt.Errorf("schema: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	case 1:
+		return migrate1to2(ctx, sdb)
 	default:
 		return fmt.Errorf("schema version %d, this binary knows %d", v, schemaVersion)
 	}
-	if _, err := tx.ExecContext(ctx, db.Schema); err != nil {
-		return fmt.Errorf("schema: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+}
+
+// migrate1to2 rebuilds peer_requests to add the 'cancelled' terminal state to
+// its CHECK constraints and the optional repo column for named checkouts.
+func migrate1to2(ctx context.Context, sdb *sql.DB) error {
+	conn, err := sdb.Conn(ctx)
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+		return fmt.Errorf("migrate 1->2: disable foreign_keys: %w", err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys = ON") }()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var v int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		return err
+	}
+	if v == schemaVersion {
+		return nil
+	}
+	if v != 1 {
+		return fmt.Errorf("migrate 1->2: unexpected schema version %d", v)
+	}
+
+	const stmts = `
+CREATE TABLE peer_requests_new (
+    id                TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 64),
+    sender            TEXT NOT NULL CHECK (length(sender) BETWEEN 1 AND 64),
+    target            TEXT NOT NULL CHECK (length(target) BETWEEN 1 AND 64),
+    text              TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 16384),
+    state             TEXT NOT NULL CHECK (state IN ('waiting', 'delivered', 'running', 'parked', 'approved', 'done', 'failed', 'denied', 'expired', 'cancelled')),
+    attempt           INTEGER NOT NULL DEFAULT 0,
+    instance          TEXT CHECK (length(instance) <= 128),
+    run_token_hash    TEXT CHECK (length(run_token_hash) <= 64),
+    delivered_at      INTEGER,
+    claimed_at        INTEGER,
+    expires_at        INTEGER,
+    approval_cycles   INTEGER NOT NULL DEFAULT 0 CHECK (approval_cycles >= 0),
+    tool              TEXT CHECK (length(tool) <= 128),
+    step              TEXT CHECK (length(step) <= 8192),
+    step_hash         TEXT CHECK (length(step_hash) <= 64),
+    notified_at       INTEGER,
+    parent_id         TEXT CHECK (length(parent_id) <= 64) REFERENCES peer_requests (id) ON DELETE RESTRICT,
+    reason            TEXT CHECK (reason IN ('listener_lost', 'timeout', 'run_failed', 'no_output', 'invalid_output', 'gate_unverified')),
+    summary           TEXT CHECK (length(summary) <= 4096),
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    park_kind         TEXT CHECK (park_kind IN ('step', 'limit')),
+    fingerprint       TEXT CHECK (length(fingerprint) <= 64),
+    park_reason       TEXT CHECK (length(park_reason) <= 300),
+    spent_usd         REAL NOT NULL DEFAULT 0 CHECK (spent_usd >= 0),
+    used_seconds      INTEGER NOT NULL DEFAULT 0 CHECK (used_seconds >= 0),
+    allowance_usd     REAL NOT NULL DEFAULT 10 CHECK (allowance_usd >= 0),
+    allowance_seconds INTEGER NOT NULL DEFAULT 7200 CHECK (allowance_seconds >= 0),
+    prompt_id         TEXT CHECK (length(prompt_id) <= 128),
+    repo              TEXT CHECK (length(repo) <= 64),
+    CHECK ((expires_at IS NULL) = (state IN ('done', 'failed', 'denied', 'expired', 'cancelled'))),
+    CHECK ((reason IS NOT NULL) = (state = 'failed')),
+    CHECK (state <> 'running' OR (instance IS NOT NULL AND run_token_hash IS NOT NULL AND claimed_at IS NOT NULL))
+);
+INSERT INTO peer_requests_new (
+    id, sender, target, text, state, attempt, instance, run_token_hash,
+    delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash,
+    notified_at, parent_id, reason, summary, created_at, updated_at, park_kind,
+    fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id
+) SELECT
+    id, sender, target, text, state, attempt, instance, run_token_hash,
+    delivered_at, claimed_at, expires_at, approval_cycles, tool, step, step_hash,
+    notified_at, parent_id, reason, summary, created_at, updated_at, park_kind,
+    fingerprint, park_reason, spent_usd, used_seconds, allowance_usd, allowance_seconds, prompt_id
+FROM peer_requests;
+DROP TABLE peer_requests;
+ALTER TABLE peer_requests_new RENAME TO peer_requests;
+CREATE INDEX peer_requests_target_state ON peer_requests (target, state, expires_at);
+CREATE INDEX peer_requests_expires ON peer_requests (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX peer_requests_token ON peer_requests (run_token_hash) WHERE run_token_hash IS NOT NULL;
+CREATE INDEX peer_requests_parent ON peer_requests (parent_id) WHERE parent_id IS NOT NULL;
+PRAGMA user_version = 2;
+`
+	if _, err := tx.ExecContext(ctx, stmts); err != nil {
+		return fmt.Errorf("migrate 1->2: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("migrate 1->2: foreign_key_check: %w", err)
+	}
+	hasViolation := rows.Next()
+	rerr := rows.Err()
+	rows.Close()
+	if rerr != nil {
+		return fmt.Errorf("migrate 1->2: foreign_key_check: %w", rerr)
+	}
+	if hasViolation {
+		return errors.New("migrate 1->2: foreign_key_check found violations")
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("migrate 1->2 commit: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+		return fmt.Errorf("migrate 1->2: re-enable foreign_keys: %w", err)
+	}
+	return nil
 }
 
 // Close closes the database.

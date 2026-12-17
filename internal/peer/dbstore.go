@@ -152,7 +152,7 @@ func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Reque
 		}
 		now := r.CreatedAt.UnixMilli()
 		if err := q.InsertPeerRequest(ctx, store.InsertPeerRequestParams{
-			ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text,
+			ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
 			State: string(r.State), ExpiresAt: msp(r.ExpiresAt), ParentID: optional(r.ParentID),
 			CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
@@ -645,7 +645,7 @@ func timeFrom(ms *int64) time.Time {
 
 func requestFrom(r store.PeerRequest) Request {
 	return Request{
-		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text,
+		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: deref(r.Repo),
 		State: RequestState(r.State), Attempt: r.Attempt, Instance: deref(r.Instance), TokenHash: deref(r.RunTokenHash),
 		DeliveredAt: timeFrom(r.DeliveredAt), ClaimedAt: timeFrom(r.ClaimedAt), ExpiresAt: timeFrom(r.ExpiresAt),
 		ApprovalCycles: r.ApprovalCycles, Tool: deref(r.Tool), Step: deref(r.Step), StepHash: deref(r.StepHash),

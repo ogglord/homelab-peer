@@ -473,3 +473,93 @@ func TestStatusShowListAndHosts(t *testing.T) {
 		t.Fatalf("list --host homeassistant = %q, want 1 line for req-s1", rl.out)
 	}
 }
+
+func TestCancelSenderOnlyQueueFreeAndRaceGuard(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	ha, lab := h.Serve(haCaller), h.Serve(homelabCaller)
+	haCl, err := peerclient.New(ha.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := haCl.Hello(context.Background(), peerclient.Hello{Instance: "ha-1", StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.Request(homelabCaller, "req-c1", "homeassistant", "long task")
+	h.Request(homelabCaller, "req-c2", "homeassistant", "queued task")
+	claim, err := haCl.Claim(context.Background(), "req-c1", 0, "ha-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Target cannot cancel (sender only).
+	if r := peerCmd("", "--json", "--hub", ha.URL(), "cancel", "req-c1"); r.code == 0 {
+		t.Fatalf("target cancel succeeded: %+v", r)
+	}
+
+	// Sender cancels running req-c1.
+	rc := peerCmd("", "--json", "--hub", lab.URL(), "cancel", "req-c1")
+	if rc.code != 0 {
+		t.Fatalf("sender cancel: %+v", rc)
+	}
+	if got := rc.json(t, rc.out)["request"].(map[string]any); got["state"] != "cancelled" {
+		t.Fatalf("cancelled request = %v", got)
+	}
+
+	// Cancelling again is idempotent.
+	if rc2 := peerCmd("", "--hub", lab.URL(), "cancel", "req-c1"); rc2.code != 0 || !strings.Contains(rc2.out, "cancelled") {
+		t.Fatalf("idempotent cancel: %+v", rc2)
+	}
+
+	// Late PostResult from the cancelled run is discarded.
+	ack, err := haCl.PostResult(context.Background(), peerclient.ResultPost{
+		RequestID: "req-c1", Attempt: claim.Request.Attempt, Instance: "ha-1",
+		Outcome: peerclient.StateDone, Summary: "too late",
+	})
+	if err != nil || !ack.Discarded || ack.Request.State != peerclient.StateCancelled {
+		t.Fatalf("late result after cancel: %+v, %v", ack, err)
+	}
+
+	// Target's queue is freed: req-c2 can now be claimed and finished!
+	claim2, err := haCl.Claim(context.Background(), "req-c2", 0, "ha-1")
+	if err != nil {
+		t.Fatalf("claim req-c2 after cancel: %v", err)
+	}
+	if _, err := haCl.PostResult(context.Background(), peerclient.ResultPost{
+		RequestID: "req-c2", Attempt: claim2.Request.Attempt, Instance: "ha-1",
+		Outcome: peerclient.StateDone, Summary: "finished",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelling an already-done request returns 409 already_terminal.
+	rcDone := peerCmd("", "--json", "--hub", lab.URL(), "cancel", "req-c2")
+	if rcDone.code == 0 || rcDone.json(t, rcDone.stderr)["code"] != "already_terminal" {
+		t.Fatalf("cancel already done: %+v", rcDone)
+	}
+}
+
+func TestSendRequestWithRepoFlag(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	lab := h.Serve(homelabCaller)
+
+	r := peerCmd("check repo\n", "--json", "--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--repo", "infra", "--id", "req-repo", "-")
+	if r.code != 0 {
+		t.Fatalf("send --repo: %+v", r)
+	}
+	rs := peerCmd("", "--json", "--hub", lab.URL(), "status", "req-repo")
+	if rs.code != 0 {
+		t.Fatalf("status: %+v", rs)
+	}
+	if got := rs.json(t, rs.out)["request"].(map[string]any); got["repo"] != "infra" {
+		t.Fatalf("request repo = %v, want infra", got["repo"])
+	}
+
+	// Invalid repo name is rejected by the hub.
+	rBad := peerCmd("", "--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--repo", "../etc", "--id", "req-bad-repo", "hi")
+	if rBad.code == 0 {
+		t.Fatalf("invalid repo succeeded: %+v", rBad)
+	}
+}

@@ -71,4 +71,5 @@ type PeerRequest struct {
 	AllowanceUsd     float64
 	AllowanceSeconds int64
 	PromptID         *string
+	Repo             *string
 }

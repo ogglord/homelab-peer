@@ -131,6 +131,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 						ArgsUsage: "<text...|->",
 						Flags: []cli.Flag{
 							&cli.StringFlag{Name: "target", Required: true, Usage: "host whose agent runs the request"},
+							&cli.StringFlag{Name: "repo", Usage: "named checkout on the target host to build the run's worktree from"},
 							&cli.StringFlag{Name: "id", Usage: "request id (a retry with the same id has no second effect)"},
 							&cli.BoolFlag{Name: "wait", Usage: "wait for the outcome, as `peer wait`"},
 							&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "with --wait, how long to wait"},
@@ -174,6 +175,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Usage:     "Show a request's full prompt, result and timeline",
 				ArgsUsage: "<id>",
 				Action:    e.show,
+			},
+			{
+				Name:      "cancel",
+				Usage:     "Cancel a pending, running or parked request sent by this host",
+				ArgsUsage: "<id>",
+				Action:    e.cancel,
 			},
 			{
 				Name:   "hosts",
@@ -220,6 +227,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					&cli.StringFlag{Name: "claude", Usage: "claude binary; enables request runs"},
 					&cli.StringFlag{Name: "run-dir", Usage: "working directory of runs without --checkout (default: the current directory)"},
 					&cli.StringFlag{Name: "checkout", Usage: "git checkout each request runs in a worktree of (<state-dir>/" + peerclient.RunsDirName + "/<request>), kept until the request ends"},
+					&cli.StringSliceFlag{Name: "checkouts", Usage: "named git checkout name=path for requests with --repo <name> (repeatable)"},
 					&cli.StringFlag{Name: "state-dir", EnvVars: []string{"STATE_DIRECTORY"}, Usage: "result outbox and worktree location (default: $XDG_STATE_HOME/homelab-peer)"},
 					&cli.StringSliceFlag{Name: "allow", Usage: "tool rule a run may use without classification or approval (repeatable; none: the default list; the reply verbs are always allowed)"},
 					&cli.StringSliceFlag{Name: "deny", Usage: "tool rule a run may never use (repeatable; none: the default list; the hard-deny floor is always added)"},
@@ -379,7 +387,7 @@ func (e env) sendRequest(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.SendRequest(c.Context, id, c.String("target"), text)
+	res, err := cl.SendRequestWithRepo(c.Context, id, c.String("target"), text, c.String("repo"))
 	if err != nil {
 		return fmt.Errorf("sending request %s: %w", id, err)
 	}
@@ -676,6 +684,9 @@ func (e env) status(c *cli.Context) error {
 		return nil
 	}
 	fmt.Fprintf(e.out, "request %s (%s -> %s)\n", r.ID, r.Sender, r.Target)
+	if r.Repo != nil && *r.Repo != "" {
+		fmt.Fprintf(e.out, "  repo:            %s\n", *r.Repo)
+	}
 	fmt.Fprintf(e.out, "  state:           %s\n", r.State)
 	fmt.Fprintf(e.out, "  attempts:        %d\n", r.Attempt)
 	fmt.Fprintf(e.out, "  approval rounds: %d\n", r.ApprovalCycles)
@@ -772,6 +783,29 @@ func (e env) show(c *cli.Context) error {
 	if !r.UpdatedAt.Equal(r.CreatedAt) {
 		fmt.Fprintf(e.out, "  %s  state=%s\n", r.UpdatedAt.Local().Format(time.DateTime), r.State)
 	}
+	return nil
+}
+
+func (e env) cancel(c *cli.Context) error {
+	if c.NArg() != 1 {
+		return errors.New("usage: peer cancel <id>")
+	}
+	cl, err := hubClient(c)
+	if err != nil {
+		return err
+	}
+	r, err := cl.Cancel(c.Context, c.Args().First())
+	if err != nil {
+		if peerclient.IsProblem(err, "not_found") {
+			return errors.New("hub does not support cancel (upgrade peer-hub)")
+		}
+		return err
+	}
+	if jsonFlag(c) {
+		writeJSON(e.out, map[string]any{"success": true, "request": r})
+		return nil
+	}
+	fmt.Fprintf(e.out, "request %s %s\n", r.ID, r.State)
 	return nil
 }
 
@@ -1073,15 +1107,57 @@ func runsConfig(c *cli.Context, log *slog.Logger) (*peerclient.Runs, error) {
 	if deny := c.StringSlice("deny"); len(deny) > 0 {
 		rules.Deny = deny
 	}
+	checkouts, err := parseCheckouts(c.StringSlice("checkouts"))
+	if err != nil {
+		return nil, err
+	}
 	return &peerclient.Runs{
 		Launcher: peerclient.Launcher{
 			Claude: c.String("claude"), Peer: c.String("peer"), Dir: c.String("run-dir"), Rules: rules, Policy: policy,
 			Model: c.String("model"), Log: log,
 		},
-		Checkout: c.String("checkout"),
-		RunsDir:  filepath.Join(state, peerclient.RunsDirName),
-		Outbox:   outbox,
+		Checkout:  c.String("checkout"),
+		Checkouts: checkouts,
+		RunsDir:   filepath.Join(state, peerclient.RunsDirName),
+		Outbox:    outbox,
 	}, nil
+}
+
+func validCheckoutName(name string) bool {
+	if name == "" || len(name) > 64 || name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// parseCheckouts parses repeatable "name=path" checkout entries into a map of
+// repo name to absolute path.
+func parseCheckouts(entries []string) (map[string]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		name, path, ok := strings.Cut(entry, "=")
+		if !ok || name == "" || path == "" {
+			return nil, fmt.Errorf("--checkouts entry %q must be name=path", entry)
+		}
+		if !validCheckoutName(name) {
+			return nil, fmt.Errorf("--checkouts name %q is not a valid repo name", name)
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = abs
+	}
+	return out, nil
 }
 
 func stateHome() (string, error) {

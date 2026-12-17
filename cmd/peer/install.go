@@ -59,6 +59,7 @@ func installCommand(e env) *cli.Command {
 			&cli.StringFlag{Name: "peer", Usage: "installed peer to run and watch (default: ~/.nix-profile/bin/peer, else this executable)"},
 			&cli.StringFlag{Name: "claude", Usage: "claude binary; enables request runs (see listen --claude)"},
 			&cli.StringFlag{Name: "checkout", Usage: "git checkout each request runs in a worktree of (see listen --checkout)"},
+			&cli.StringSliceFlag{Name: "checkouts", Usage: "named git checkout name=path for requests with --repo <name> (repeatable)"},
 			&cli.StringSliceFlag{Name: "allow", Usage: "tool rule a run may use without approval (repeatable)"},
 			&cli.StringSliceFlag{Name: "deny", Usage: "tool rule a run may never use (repeatable)"},
 			&cli.StringFlag{Name: "policy-file", Usage: "auto-mode policy file for runs (default: ~/.config/peer/policy.json, written from `peer policy default` when missing)"},
@@ -125,6 +126,16 @@ func (e env) serviceInstall(c *cli.Context) error {
 	}
 	if v := c.String("description"); v != "" {
 		s.Listen = append(s.Listen, "--description", v)
+	}
+	if checkouts := c.StringSlice("checkouts"); len(checkouts) > 0 {
+		parsed, err := parseCheckouts(checkouts)
+		if err != nil {
+			return err
+		}
+		for _, entry := range checkouts {
+			name, _, _ := strings.Cut(entry, "=")
+			s.Listen = append(s.Listen, "--checkouts", name+"="+parsed[name])
+		}
 	}
 	for _, r := range c.StringSlice("allow") {
 		s.Listen = append(s.Listen, "--allow", r)

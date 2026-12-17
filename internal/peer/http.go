@@ -70,6 +70,8 @@ func problem(err error) error {
 		return httpx.Forbidden("child_request", "a request sent by a run may not send requests")
 	case errors.Is(err, ErrSelfRequest):
 		return httpx.Forbidden("self_request", "a run may not send a request to its own host")
+	case errors.Is(err, ErrAlreadyTerminal):
+		return httpx.Conflict("already_terminal", "the request has already finished")
 	case errors.Is(err, ErrInvalidCode):
 		return httpx.Forbidden("invalid_code", "the enrolment code is wrong, used or expired")
 	case errors.Is(err, ErrInvalidKey):
@@ -123,7 +125,7 @@ func queryInt(r *http.Request, name string, def int64) (int64, error) {
 func queryState(r *http.Request) (RequestState, error) {
 	st := RequestState(r.URL.Query().Get("state"))
 	switch st {
-	case "", ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqDone, ReqFailed, ReqDenied, ReqExpired:
+	case "", ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqDone, ReqFailed, ReqDenied, ReqExpired, ReqCancelled:
 		return st, nil
 	}
 	return "", httpx.BadRequest("invalid_state", "state is not a request state")
@@ -152,6 +154,7 @@ func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 		"POST /peer/result":                svc.httpResult,
 		"GET /peer/requests/{id}":          svc.httpWait,
 		"GET /peer/requests/{id}/detail":   svc.httpRequestDetail,
+		"POST /peer/requests/{id}/cancel":  svc.httpCancel,
 	}
 	mux := http.NewServeMux()
 	for pattern, op := range ops {
@@ -209,7 +212,7 @@ func (s *Service) httpSend(r *http.Request, c Caller) (any, error) {
 	}
 	res, err := s.Send(r.Context(), c, Send{
 		ID: b.ID, Kind: b.Kind, Sender: b.Sender, Target: b.Target, Phase: b.Phase, Body: b.Body,
-		RequestID: b.RequestID, Text: b.Text, RunToken: r.Header.Get("X-Peer-Run-Token"),
+		RequestID: b.RequestID, Text: b.Text, Repo: b.Repo, RunToken: r.Header.Get("X-Peer-Run-Token"),
 		Legacy: b.Name != "" || b.Value != "" || len(b.SecretNames) > 0,
 	})
 	if err != nil {
@@ -357,6 +360,14 @@ func (s *Service) httpRequestDetail(r *http.Request, c Caller) (any, error) {
 	return requestDetailJSON{Request: requestOut(req), Messages: messagesOut(msgs)}, nil
 }
 
+func (s *Service) httpCancel(r *http.Request, c Caller) (any, error) {
+	req, err := s.Cancel(r.Context(), c, r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	return requestOut(req), nil
+}
+
 // httpRequestEvents streams state changes and linked messages for one request (SSE).
 func (s *Service) httpRequestEvents(w http.ResponseWriter, r *http.Request) {
 	c, _ := callerFrom(r.Context())
@@ -403,7 +414,8 @@ func (s *Service) httpStream(w http.ResponseWriter, r *http.Request) {
 	_ = httpx.Stream{Ctx: r.Context(), Heartbeat: s.Heartbeat(), Run: func(ctx context.Context, emit func(string, any) error) error {
 		return sub.Run(ctx,
 			func(m Message) error { return emit("message", messageOut(m)) },
-			func(rq Request) error { return emit("request", frameOut(rq)) })
+			func(rq Request) error { return emit("request", frameOut(rq)) },
+			func(id string) error { return emit("cancel", map[string]string{"request_id": id}) })
 	}}.Serve(w)
 }
 

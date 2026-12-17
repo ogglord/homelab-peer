@@ -57,6 +57,7 @@ type Send struct {
 	Phase     string `json:"phase,omitempty"`
 	Body      string `json:"body,omitempty"`
 	Text      string `json:"text,omitempty"` // request only
+	Repo      string `json:"repo,omitempty"` // request only
 	RequestID string `json:"request_id,omitempty"`
 }
 
@@ -228,7 +229,18 @@ func (c *Client) Send(ctx context.Context, s Send) (SendResult, error) {
 
 // SendRequest sends a request for target to run.
 func (c *Client) SendRequest(ctx context.Context, id, target, text string) (SendResult, error) {
-	return c.Send(ctx, Send{ID: id, Kind: KindRequest, Target: target, Text: text})
+	return c.SendRequestWithRepo(ctx, id, target, text, "")
+}
+
+// SendRequestWithRepo sends a request for target to run in a named checkout.
+func (c *Client) SendRequestWithRepo(ctx context.Context, id, target, text, repo string) (SendResult, error) {
+	return c.Send(ctx, Send{ID: id, Kind: KindRequest, Target: target, Text: text, Repo: repo})
+}
+
+// Cancel cancels a non-terminal request sent by this host.
+func (c *Client) Cancel(ctx context.Context, id string) (Request, error) {
+	var r Request
+	return r, c.do(ctx, http.MethodPost, "/peer/requests/"+url.PathEscape(id)+"/cancel", nil, &r)
 }
 
 type Request struct {
@@ -236,6 +248,7 @@ type Request struct {
 	Sender           string     `json:"sender"`
 	Target           string     `json:"target"`
 	Text             string     `json:"text"`
+	Repo             *string    `json:"repo,omitempty"`
 	State            string     `json:"state"`
 	Attempt          int64      `json:"attempt"`
 	Instance         *string    `json:"instance"`
@@ -264,19 +277,20 @@ type Request struct {
 
 // Request states the client acts on (PeerRequestState).
 const (
-	StateApproved = "approved"
-	StateParked   = "parked"
-	StateDone     = "done"
-	StateFailed   = "failed"
-	StateDenied   = "denied"
-	StateExpired  = "expired"
+	StateApproved  = "approved"
+	StateParked    = "parked"
+	StateDone      = "done"
+	StateFailed    = "failed"
+	StateDenied    = "denied"
+	StateExpired   = "expired"
+	StateCancelled = "cancelled"
 )
 
-// Terminal reports whether the request has ended: done, failed, denied or
-// expired.
+// Terminal reports whether the request has ended: done, failed, denied,
+// expired or cancelled.
 func (r Request) Terminal() bool {
 	switch r.State {
-	case StateDone, StateFailed, StateDenied, StateExpired:
+	case StateDone, StateFailed, StateDenied, StateExpired, StateCancelled:
 		return true
 	}
 	return false
@@ -290,6 +304,7 @@ type RequestFrame struct {
 	Sender         string    `json:"sender"`
 	Target         string    `json:"target"`
 	Text           string    `json:"text"`
+	Repo           *string   `json:"repo,omitempty"`
 	State          string    `json:"state"`
 	Attempt        int64     `json:"attempt"`
 	ApprovalCycles int64     `json:"approval_cycles"`

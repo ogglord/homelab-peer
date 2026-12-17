@@ -34,6 +34,7 @@ type sendBody struct {
 	Body      string `json:"body,omitempty"`
 	RequestID string `json:"request_id,omitempty"`
 	Text      string `json:"text,omitempty"`
+	Repo      string `json:"repo,omitempty"`
 	// The removed secret handover: any of them refuses the send.
 	Name        string   `json:"name,omitempty"`
 	Value       string   `json:"value,omitempty"`
@@ -119,6 +120,7 @@ type requestJSON struct {
 	Sender           string       `json:"sender"`
 	Target           string       `json:"target"`
 	Text             string       `json:"text"`
+	Repo             *string      `json:"repo,omitempty"`
 	SecretNames      []string     `json:"secret_names"` // always empty
 	State            RequestState `json:"state"`
 	Attempt          int64        `json:"attempt"`
@@ -153,6 +155,7 @@ type requestFrameJSON struct {
 	Sender         string       `json:"sender"`
 	Target         string       `json:"target"`
 	Text           string       `json:"text"`
+	Repo           *string      `json:"repo,omitempty"`
 	SecretNames    []string     `json:"secret_names"` // always empty
 	State          RequestState `json:"state"`
 	Attempt        int64        `json:"attempt"`
@@ -257,7 +260,7 @@ func messagesOut(ms []Message) []messageJSON {
 
 func requestOut(r Request) requestJSON {
 	out := requestJSON{
-		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, SecretNames: []string{},
+		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo), SecretNames: []string{},
 		State: r.State, Attempt: r.Attempt, Instance: optional(r.Instance),
 		ApprovalCycles: r.ApprovalCycles, Tool: optional(r.Tool), Step: optional(r.Step), StepHash: optional(r.StepHash),
 		Summary: optional(r.Summary), ResultSecrets: []string{}, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
@@ -287,7 +290,7 @@ func requestsOut(rs []Request) []requestJSON {
 
 func frameOut(r Request) requestFrameJSON {
 	return requestFrameJSON{
-		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, SecretNames: []string{},
+		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo), SecretNames: []string{},
 		State: r.State, Attempt: r.Attempt, ApprovalCycles: r.ApprovalCycles,
 		StepHash: optional(r.StepHash), ParentID: optional(r.ParentID), CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt,
 	}

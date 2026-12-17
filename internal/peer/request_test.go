@@ -686,3 +686,74 @@ func TestGateUnverifiedHelloFailsQueuedRequests(t *testing.T) {
 		t.Error("the flag outlived a hello without it")
 	}
 }
+
+type stubPrompter struct {
+	mu        sync.Mutex
+	withdrawn []string
+}
+
+func (p *stubPrompter) SendPrompt(_ context.Context, r Request) (string, error) {
+	return "prompt-" + r.ID, nil
+}
+
+func (p *stubPrompter) Withdraw(_ context.Context, r Request) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.withdrawn = append(p.withdrawn, r.ID+":"+r.PromptID)
+}
+
+func TestCancelWithdrawsPromptAndRacesPostResult(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h := newHub(t)
+	pr := &stubPrompter{}
+	h.svc.SetPrompter(pr)
+	h.hello(t, haCaller, haInst)
+
+	// Parked request: Cancel withdraws its pending Hemma prompt.
+	h.request(t, "r-park", "homeassistant")
+	tok := h.claim(t, "r-park", 0)
+	if _, err := h.svc.Park(ctx, haCaller, ParkIn{
+		ID: "r-park", Instance: haInst, Attempt: 1, Token: tok,
+		Tool: "Bash", Step: "Bash(rm /tmp/x)",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := h.svc.Cancel(ctx, homelab, "r-park")
+	if err != nil || cancelled.State != ReqCancelled {
+		t.Fatalf("cancel parked: %+v, %v", cancelled, err)
+	}
+	pr.mu.Lock()
+	got := append([]string(nil), pr.withdrawn...)
+	pr.mu.Unlock()
+	if len(got) != 1 || got[0] != "r-park:prompt-r-park" {
+		t.Fatalf("withdrawn = %v, want [r-park:prompt-r-park]", got)
+	}
+
+	// Concurrent Cancel vs PostResult race: exactly one wins, 1 result message.
+	h.request(t, "r-race", "homeassistant")
+	_ = h.claim(t, "r-race", 0)
+	var cancelWon, resultWon bool
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Go(func() {
+		<-start
+		_, err := h.svc.Cancel(ctx, homelab, "r-race")
+		cancelWon = err == nil
+	})
+	wg.Go(func() {
+		<-start
+		_, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{
+			ID: "r-race", Instance: haInst, Attempt: 1, State: ReqDone, Summary: "ok",
+		})
+		resultWon = err == nil && !discarded
+	})
+	close(start)
+	wg.Wait()
+	if cancelWon == resultWon {
+		t.Fatalf("race: cancelWon=%v resultWon=%v, want exactly one winner", cancelWon, resultWon)
+	}
+	if ms := h.results(t, "r-race"); len(ms) != 1 {
+		t.Fatalf("expected 1 result message, got %d", len(ms))
+	}
+}

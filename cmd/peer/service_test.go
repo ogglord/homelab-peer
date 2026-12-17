@@ -553,3 +553,32 @@ func TestServiceDetachedEndToEnd(t *testing.T) {
 		f.Close()
 	}
 }
+
+func TestServiceFileCheckouts(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "peer.json")
+	if err := os.WriteFile(cfg, []byte(`{
+		"hub": "http://100.64.0.1:7790",
+		"checkout": "./main-repo",
+		"checkouts": {"infra": "./repos/infra", "peer": "/abs/peer"}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := loadServiceFile(cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, "repos/infra"); f.Checkouts["infra"] != want {
+		t.Fatalf("checkouts[infra] = %q, want %q", f.Checkouts["infra"], want)
+	}
+	if f.Checkouts["peer"] != "/abs/peer" {
+		t.Fatalf("checkouts[peer] = %q, want /abs/peer", f.Checkouts["peer"])
+	}
+	s := serviceSettings{Hub: f.Hub, Checkout: f.Checkout, Checkouts: f.Checkouts}
+	args := s.listenArgs()
+	wantInfra := "infra=" + filepath.Join(dir, "repos/infra")
+	if !slices.Contains(args, "--checkouts") || !slices.Contains(args, wantInfra) || !slices.Contains(args, "peer=/abs/peer") {
+		t.Fatalf("listenArgs = %v", args)
+	}
+}

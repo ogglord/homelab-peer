@@ -213,10 +213,12 @@ func (s *session) run(ctx context.Context, opened func()) error {
 		l.OnHello(id)
 	}
 	var onRequest func(RequestFrame) error
+	var onCancel func(string) error
 	streamCtx := ctx
 	if s.runs != nil {
 		s.runs.cancelRuns(id.Cancel)
 		onRequest = func(f RequestFrame) error { s.runs.push(f); return nil }
+		onCancel = func(reqID string) error { s.runs.cancelRuns([]string{reqID}); return nil }
 		var cancel context.CancelCauseFunc
 		streamCtx, cancel = context.WithCancelCause(ctx)
 		defer cancel(nil)
@@ -243,7 +245,7 @@ func (s *session) run(ctx context.Context, opened func()) error {
 		opened()
 		s.log.Info("hub stream open", "host", id.Host, "instance", l.Instance, "after", s.last)
 	}
-	err = l.Client.Stream(streamCtx, l.Instance, s.last, idle, connected, func(m Message) error {
+	err = l.Client.StreamWithCancel(streamCtx, l.Instance, s.last, idle, connected, func(m Message) error {
 		if m.Seq <= s.last {
 			s.log.Debug("dropping duplicate delivery", "seq", m.Seq)
 			return nil
@@ -257,7 +259,7 @@ func (s *session) run(ctx context.Context, opened func()) error {
 		}
 		s.acked = m.Seq
 		return nil
-	}, onRequest)
+	}, onRequest, onCancel)
 	if cause := context.Cause(streamCtx); errors.Is(cause, errGateFlipped) {
 		return cause
 	}

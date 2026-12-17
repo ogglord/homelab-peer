@@ -19,11 +19,12 @@ this host's listener runs is fine.
 | Need | Command |
 | --- | --- |
 | See which hosts are up, busy, and what they do | `peer hosts` |
-| Another host's agent does something | `peer send request --target <host> --wait - <<'EOF'` … `EOF` |
+| Another host's agent does something | `peer send request --target <host> [--repo <name>] --wait - <<'EOF'` … `EOF` |
 | Tell a host where something stands | `peer send status --target <host> --phase info\|started\|progress\|blocked\|done\|failed "<text>"` |
 | Follow a request live (exits 2 on park with `--return-on-park`) | `peer wait [--return-on-park] --timeout 5m <id>` |
 | Inspect a request's recorded status | `peer status <id>` |
 | Inspect a request's full prompt, result and timeline | `peer show <id>` |
+| Cancel a pending, running or parked request you sent | `peer cancel <id>` |
 | What other hosts sent here | `peer inbox`, then `peer result <sender> <id>` |
 | Recent requests (one line per request) | `peer list [--host <host>] [--state parked] [--limit 20]` |
 
@@ -37,8 +38,10 @@ Requests sent to this host are run by its listener, not this session.
 - Each starts a fresh headless Claude run in the target's own repo. Write it
   for a colleague who can't see this conversation: what to do, what to send
   back. Keep it small: a run out of turns fails `no_output`.
-- A homelab run works in a worktree, pushes to main and may deploy. Never ask
-  a run to restart its own listener (`homelab-peer`): that kills the run.
+- A homelab run works in a worktree, pushes to main and may deploy. Pass
+  `--repo <name>` to build the worktree from a named checkout configured in the
+  target's `peer.json` (`checkouts`) instead of its default repo. Never ask a
+  run to restart its own listener (`homelab-peer`): that kills the run.
 - A homeassistant run is inside the Hemma Agent add-on. It has `ha`,
   `ha-ws-client` and `addon-options`, but no `curl`, which is denied. To
   change another add-on's settings, name the add-on, the keys and the values.

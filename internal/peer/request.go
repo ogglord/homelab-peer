@@ -64,12 +64,13 @@ const (
 	ReqFailed    RequestState = "failed"
 	ReqDenied    RequestState = "denied"
 	ReqExpired   RequestState = "expired"
+	ReqCancelled RequestState = "cancelled"
 )
 
 // Terminal reports whether s is a final state.
 func (s RequestState) Terminal() bool {
 	switch s {
-	case ReqDone, ReqFailed, ReqDenied, ReqExpired:
+	case ReqDone, ReqFailed, ReqDenied, ReqExpired, ReqCancelled:
 		return true
 	}
 	return false
@@ -142,13 +143,14 @@ func StepTextHash(step string) string {
 
 // Request-scoped domain errors.
 var (
-	ErrUnknownRequest = errors.New("peer: no such request")
-	ErrBusy           = errors.New("peer: the host already has a running request")
-	ErrNotClaimable   = errors.New("peer: request is not claimable at this attempt")
-	ErrNotRunning     = errors.New("peer: request is not running")
-	ErrRunToken       = errors.New("peer: run token is not valid for this request")
-	ErrChildRequest   = errors.New("peer: a request sent by a run may not send requests")
-	ErrSelfRequest    = errors.New("peer: a run may not send a request to its own host")
+	ErrUnknownRequest  = errors.New("peer: no such request")
+	ErrBusy            = errors.New("peer: the host already has a running request")
+	ErrNotClaimable    = errors.New("peer: request is not claimable at this attempt")
+	ErrNotRunning      = errors.New("peer: request is not running")
+	ErrRunToken        = errors.New("peer: run token is not valid for this request")
+	ErrChildRequest    = errors.New("peer: a request sent by a run may not send requests")
+	ErrSelfRequest     = errors.New("peer: a run may not send a request to its own host")
+	ErrAlreadyTerminal = errors.New("peer: request has already finished")
 )
 
 // Request is one peer request row. Zero times and empty strings mean none.
@@ -157,6 +159,7 @@ type Request struct {
 	Sender         string
 	Target         string
 	Text           string
+	Repo           string
 	State          RequestState
 	Attempt        int64
 	Instance       string
@@ -292,18 +295,37 @@ func hashToken(token string) string {
 
 // ── creation ────────────────────────────────────────────────────────────
 
+func validRepoName(name string) bool {
+	if name == "" {
+		return true
+	}
+	if len(name) > maxHost || name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // sendRequest stores a request. parent is the request whose run sent it
 // (Send checked the run may), "" for one sent outside a run.
 func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent string) (SendResult, error) {
 	switch {
 	case in.Text == "" || utf8.RuneCountInString(in.Text) > maxText:
 		return SendResult{}, invalid("text must be 1 to 16384 characters")
+	case !validRepoName(in.Repo):
+		return SendResult{}, invalid("repo must be 1 to 64 safe name characters (letters, digits, ., _, -)")
 	case in.Phase != "" || in.Body != "" || in.RequestID != "":
 		return SendResult{}, invalid("phase, body and request_id are not allowed on a request")
 	}
 	now := s.now()
 	r := Request{
-		ID: in.ID, Sender: c.Host, Target: in.Target, Text: in.Text, State: ReqWaiting,
+		ID: in.ID, Sender: c.Host, Target: in.Target, Text: in.Text, Repo: in.Repo, State: ReqWaiting,
 		ParentID: parent, ExpiresAt: now.Add(QueueTTL), CreatedAt: now, UpdatedAt: now,
 	}
 	prev, existing, err := s.st.CreateRequest(ctx, r)
@@ -525,6 +547,57 @@ func (s *Service) PostResult(ctx context.Context, c Caller, in ResultIn) (Reques
 		s.leftRunning(ctx, r)
 	}
 	return r, discarded, nil
+}
+
+// Cancel moves a non-terminal request to cancelled. Only its sender may cancel
+// it. Cancelling an already-cancelled request is idempotent; cancelling a
+// request that already finished in another terminal state returns
+// ErrAlreadyTerminal. Stops an active run via the target's stream, withdraws
+// any pending Hemma approval prompt, and pushes the target's remaining queue.
+func (s *Service) Cancel(ctx context.Context, c Caller, id string) (Request, error) {
+	prev, ok, err := s.st.Request(ctx, id)
+	switch {
+	case err != nil:
+		return Request{}, err
+	case !ok:
+		return Request{}, ErrUnknownRequest
+	case prev.Sender != c.Host:
+		return Request{}, ErrNotPermitted
+	case prev.State == ReqCancelled:
+		return prev, nil
+	case prev.State.Terminal():
+		return Request{}, ErrAlreadyTerminal
+	}
+	won, err := s.finish(ctx, FinishSpec{
+		ID:   id,
+		From: []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved},
+		To:   ReqCancelled,
+		Now:  s.now(),
+	})
+	if err != nil {
+		return Request{}, err
+	}
+	cur, ok, err := s.st.Request(ctx, id)
+	if err != nil {
+		return Request{}, err
+	}
+	if !ok {
+		return Request{}, ErrUnknownRequest
+	}
+	if !won {
+		if cur.State == ReqCancelled {
+			return cur, nil
+		}
+		return Request{}, ErrAlreadyTerminal
+	}
+	if cur.PromptID != "" {
+		s.withdraw(ctx, cur)
+	}
+	// Notify the target's connected listener to stop the run or drop it from
+	// its local queue. (s.finish already woke waiters and called pushQueued.)
+	s.broker.publishCancel(prev.Target, prev.ID)
+	s.log.Info("peer request cancelled", "request_id", id, "sender", c.Host, "target", prev.Target, "was", prev.State)
+	return cur, nil
 }
 
 // ── reading ─────────────────────────────────────────────────────────────

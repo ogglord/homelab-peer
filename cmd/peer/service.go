@@ -80,6 +80,7 @@ func serviceCommand(e env) *cli.Command {
 			&cli.StringFlag{Name: "model", Usage: "model for runs"},
 			&cli.StringFlag{Name: "claude", Usage: `claude binary, "auto" or "none"`},
 			&cli.StringFlag{Name: "checkout", Usage: "git checkout each request runs in a worktree of, kept until the request ends"},
+			&cli.StringSliceFlag{Name: "checkouts", Usage: "named git checkout name=path for requests with --repo <name> (repeatable)"},
 			&cli.StringFlag{Name: "description", Usage: "short line describing what this host is for (shown in `peer hosts`)"},
 			&cli.StringFlag{Name: "restart-on-upgrade", Usage: "installed peer binary (a symlink) to run the listener from and restart it on when it changes"},
 			&cli.StringFlag{Name: "log", Usage: "log file, rotated to <log>.1 past 5 MB (default: " + serviceLogName + " next to this binary; - for stderr)"},
@@ -96,17 +97,18 @@ func serviceCommand(e env) *cli.Command {
 
 // serviceFile is peer.json.
 type serviceFile struct {
-	Hub          string   `json:"hub"`
-	Allow        []string `json:"allow"`
-	Deny         []string `json:"deny"`
-	PolicyFile   string   `json:"policy_file"`
-	Model        string   `json:"model"`
-	MaxBudgetUSD *float64 `json:"max_budget_usd"` // accepted from older peer.json files and ignored
-	Log          string   `json:"log"`
-	Home         string   `json:"home"`
-	Claude       string   `json:"claude"`
-	Checkout     string   `json:"checkout"`
-	Description  string   `json:"description"`
+	Hub          string            `json:"hub"`
+	Allow        []string          `json:"allow"`
+	Deny         []string          `json:"deny"`
+	PolicyFile   string            `json:"policy_file"`
+	Model        string            `json:"model"`
+	MaxBudgetUSD *float64          `json:"max_budget_usd"` // accepted from older peer.json files and ignored
+	Log          string            `json:"log"`
+	Home         string            `json:"home"`
+	Claude       string            `json:"claude"`
+	Checkout     string            `json:"checkout"`
+	Checkouts    map[string]string `json:"checkouts"`
+	Description  string            `json:"description"`
 	// RestartOnUpgrade is listen's --restart-on-upgrade.
 	RestartOnUpgrade string `json:"restart_on_upgrade"`
 }
@@ -136,6 +138,17 @@ func loadServiceFile(path string, required bool) (serviceFile, error) {
 			*p = filepath.Join(dir, *p)
 		}
 	}
+	for name, p := range f.Checkouts {
+		if !validCheckoutName(name) {
+			return f, fmt.Errorf("%s: invalid checkout name %q", path, name)
+		}
+		if p == "" {
+			return f, fmt.Errorf("%s: checkout %q has an empty path", path, name)
+		}
+		if !filepath.IsAbs(p) {
+			f.Checkouts[name] = filepath.Join(dir, p)
+		}
+	}
 	if f.Claude != "" && f.Claude != "auto" && f.Claude != "none" && !filepath.IsAbs(f.Claude) {
 		f.Claude = filepath.Join(dir, f.Claude)
 	}
@@ -151,6 +164,7 @@ type serviceSettings struct {
 	Log         string // "-": stderr
 	Lock        string
 	Checkout    string
+	Checkouts   map[string]string
 	Description string
 	Claude      string // "" when none was found: no runs
 	Home        string // "" inherits
@@ -207,6 +221,17 @@ func resolveService(c *cli.Context, peer string, getenv func(string) string) (se
 	s.PolicyFile = pick("policy-file", f.PolicyFile)
 	s.Model = pick("model", f.Model)
 	s.Checkout = pick("checkout", f.Checkout)
+	s.Checkouts = f.Checkouts
+	if c.IsSet("checkouts") {
+		if s.Checkouts, err = parseCheckouts(c.StringSlice("checkouts")); err != nil {
+			return s, err
+		}
+	}
+	for name, p := range s.Checkouts {
+		if s.Checkouts[name], err = filepath.Abs(p); err != nil {
+			return s, err
+		}
+	}
 	s.Description = pick("description", f.Description)
 	s.RestartOnUpgrade = pick("restart-on-upgrade", f.RestartOnUpgrade)
 	s.Log = pick("log", f.Log)
@@ -315,6 +340,16 @@ func (s serviceSettings) listenArgs() []string {
 	}
 	if s.Checkout != "" {
 		a = append(a, "--checkout", s.Checkout)
+	}
+	if len(s.Checkouts) > 0 {
+		names := make([]string, 0, len(s.Checkouts))
+		for k := range s.Checkouts {
+			names = append(names, k)
+		}
+		slices.Sort(names)
+		for _, k := range names {
+			a = append(a, "--checkouts", k+"="+s.Checkouts[k])
+		}
 	}
 	if s.Description != "" {
 		a = append(a, "--description", s.Description)

@@ -104,6 +104,11 @@ func splitLines(data []byte, atEOF bool) (int, []byte, error) {
 // the hub closed the stream cleanly, a *StreamError for the hub's error
 // frame, a *Problem when the hub refused the stream, or the read error.
 func (c *Client) Stream(ctx context.Context, instance string, after int64, idle time.Duration, opened func(), onMessage func(Message) error, onRequest func(RequestFrame) error) error {
+	return c.StreamWithCancel(ctx, instance, after, idle, opened, onMessage, onRequest, nil)
+}
+
+// StreamWithCancel is Stream plus an optional onCancel callback for `event: cancel` frames.
+func (c *Client) StreamWithCancel(ctx context.Context, instance string, after int64, idle time.Duration, opened func(), onMessage func(Message) error, onRequest func(RequestFrame) error, onCancel func(string) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	q := url.Values{"instance": {instance}, "after": {strconv.FormatInt(after, 10)}}
@@ -139,6 +144,19 @@ func (c *Client) Stream(ctx context.Context, instance string, after int64, idle 
 				return fmt.Errorf("undecodable request frame: %w", err)
 			}
 			return onRequest(r)
+		case "cancel":
+			if onCancel == nil {
+				return nil
+			}
+			var c struct {
+				RequestID string `json:"request_id"`
+			}
+			if err := json.Unmarshal([]byte(f.data), &c); err != nil {
+				return fmt.Errorf("undecodable cancel frame: %w", err)
+			}
+			if c.RequestID != "" {
+				return onCancel(c.RequestID)
+			}
 		case "error":
 			var e struct {
 				Message string `json:"message"`

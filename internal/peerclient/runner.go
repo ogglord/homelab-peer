@@ -24,6 +24,9 @@ type Runs struct {
 	// request's first run, kept across its resumes and removed when it
 	// ends. Without it runs use Launcher.Dir.
 	Checkout string
+	// Checkouts maps named repos (from `send request --repo <name>`) to git
+	// checkouts on this host.
+	Checkouts map[string]string
 	// RunsDir holds one entry per request in progress (RunsDirName): its
 	// worktree, or an empty marker without a checkout, so the listener can
 	// delete the request's worktree and Claude session once the hub ends
@@ -168,6 +171,7 @@ func (r *runner) cancelRuns(ids []string) {
 	r.cfg.Outbox.Drop(ids)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.queue = slices.DeleteFunc(r.queue, func(f RequestFrame) bool { return slices.Contains(ids, f.ID) })
 	if r.current.ID != "" && slices.Contains(ids, r.current.ID) {
 		r.log.Warn("the hub no longer holds this run; cancelling it", "request", r.current.ID)
 		r.cancelled = true
@@ -292,16 +296,28 @@ func (r *runner) canary(ctx context.Context) error {
 // (runDirName never starts with a dot).
 const canaryDirName = ".canary"
 
+// checkoutFor returns the git checkout path to use for repo (nil/empty means
+// the default Checkout). An unconfigured repo name returns an error.
+func (r *runner) checkoutFor(repo *string) (string, error) {
+	if repo == nil || *repo == "" {
+		return r.cfg.Checkout, nil
+	}
+	if p := r.cfg.Checkouts[*repo]; p != "" {
+		return p, nil
+	}
+	return "", fmt.Errorf("unknown repo %q on this host", *repo)
+}
+
 // runDir is the working directory of request id's runs: its worktree with a
 // checkout (created on its first run), else Launcher.Dir with an empty
 // marker in RunsDir, so the sweep finds the request.
-func (r *runner) runDir(ctx context.Context, id string) (string, error) {
+func (r *runner) runDir(ctx context.Context, id, checkout string) (string, error) {
 	if r.cfg.RunsDir == "" {
 		return r.launcher.Dir, nil
 	}
 	entry := filepath.Join(r.cfg.RunsDir, runDirName(id))
-	if r.cfg.Checkout != "" {
-		return entry, PrepareRunWorktree(ctx, r.cfg.Checkout, entry)
+	if checkout != "" {
+		return entry, PrepareRunWorktree(ctx, checkout, entry)
 	}
 	return r.launcher.Dir, os.MkdirAll(entry, 0o700)
 }
@@ -309,26 +325,44 @@ func (r *runner) runDir(ctx context.Context, id string) (string, error) {
 // finish deletes what request id kept on this host once it has ended: its
 // Claude session (transcript included: it holds every value the run was
 // handed) and its worktree or marker.
-func (r *runner) finish(ctx context.Context, id string) {
+func (r *runner) finish(ctx context.Context, id, checkout string) {
 	dir := r.launcher.Dir
 	entry := ""
 	if r.cfg.RunsDir != "" {
 		entry = filepath.Join(r.cfg.RunsDir, runDirName(id))
-		if r.cfg.Checkout != "" {
+		if checkout != "" {
 			dir = entry
 		}
 	}
 	err := r.launcher.Forget(dir, id)
 	if entry != "" {
-		if r.cfg.Checkout != "" {
-			err = errors.Join(err, RemoveRunWorktree(ctx, r.cfg.Checkout, entry))
+		if checkout != "" {
+			err = errors.Join(err, RemoveRunWorktree(ctx, checkout, entry))
 		} else {
-			err = errors.Join(err, os.RemoveAll(entry))
+			// If entry was a worktree of a named checkout whose request was
+			// pruned or removed from config, forget its session under entry too.
+			err = errors.Join(err, r.launcher.Forget(entry, id), os.RemoveAll(entry))
+			for _, c := range r.allCheckouts() {
+				_ = RemoveRunWorktree(ctx, c, entry)
+			}
 		}
 	}
 	if err != nil {
 		r.log.Warn("cleaning up after the request failed", "request", id, "error", err)
 	}
+}
+
+func (r *runner) allCheckouts() []string {
+	var out []string
+	if r.cfg.Checkout != "" {
+		out = append(out, r.cfg.Checkout)
+	}
+	for _, p := range r.cfg.Checkouts {
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // sweep asks the hub about every request with an entry in RunsDir but the
@@ -361,7 +395,11 @@ func (r *runner) sweep(ctx context.Context) {
 			continue
 		}
 		r.log.Info("request ended; removing its worktree and session", "request", id, "state", req.State)
-		r.finish(ctx, id)
+		var checkout string
+		if err == nil {
+			checkout, _ = r.checkoutFor(req.Repo)
+		}
+		r.finish(ctx, id, checkout)
 	}
 }
 
@@ -440,12 +478,15 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 		env.LimitApproved = true
 	}
 
+	checkout, checkoutErr := r.checkoutFor(req.Repo)
 	var o Outcome
-	if claim.RemainingUSD <= 0 || claim.RemainingSeconds <= 0 {
+	if checkoutErr != nil {
+		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: checkoutErr.Error()}
+	} else if claim.RemainingUSD <= 0 || claim.RemainingSeconds <= 0 {
 		// Nothing left to run on: ask for more instead of starting.
 		reason := "the request's cost or time allowance is used up"
 		o = Outcome{State: RunParked, Reason: reason, Park: &ParkRecord{Kind: ParkLimit, Reason: reason, At: time.Now().UTC()}}
-	} else if dir, err := r.runDir(ctx, req.ID); err != nil {
+	} else if dir, err := r.runDir(ctx, req.ID, checkout); err != nil {
 		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: "preparing the run worktree: " + err.Error()}
 	} else {
 		o = r.launcher.Run(ctx, RunSpec{
@@ -455,6 +496,7 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 	}
 	if r.wasCancelled() {
 		log.Info("run cancelled by the hub; no result posted", "outcome", o.State)
+		r.finish(context.WithoutCancel(ctx), req.ID, checkout)
 		return
 	}
 
@@ -474,7 +516,7 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 		return
 	}
 	// The request ends with this result: nothing resumes it.
-	defer r.finish(pctx, req.ID)
+	defer r.finish(pctx, req.ID, checkout)
 	if err := r.cfg.Outbox.Post(pctx, r.hub, o.Result(ref)); err != nil {
 		log.Warn("posting the result failed; kept in the outbox when retryable", "outcome", o.State, "error", err)
 		return

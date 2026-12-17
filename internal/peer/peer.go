@@ -133,6 +133,7 @@ type Send struct {
 	Body      string
 	RequestID string
 	Text      string // request only
+	Repo      string // request only: optional named checkout on target
 	// Legacy is set when the body carried a field of the removed secret
 	// handover (name, value, secret_names): the send is refused.
 	Legacy bool
@@ -403,8 +404,8 @@ func (s *Service) Send(ctx context.Context, c Caller, in Send) (SendResult, erro
 	if err := validateCommon(in); err != nil {
 		return SendResult{}, err
 	}
-	if in.Kind != KindRequest && in.Text != "" {
-		return SendResult{}, invalid("text is only allowed on a request")
+	if in.Kind != KindRequest && (in.Text != "" || in.Repo != "") {
+		return SendResult{}, invalid("text and repo are only allowed on a request")
 	}
 	parent := ""
 	if in.RunToken != "" {

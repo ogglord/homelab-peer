@@ -71,7 +71,7 @@ CREATE TABLE peer_requests (
     sender            TEXT NOT NULL CHECK (length(sender) BETWEEN 1 AND 64),
     target            TEXT NOT NULL CHECK (length(target) BETWEEN 1 AND 64),
     text              TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 16384),
-    state             TEXT NOT NULL CHECK (state IN ('waiting', 'delivered', 'running', 'parked', 'approved', 'done', 'failed', 'denied', 'expired')),
+    state             TEXT NOT NULL CHECK (state IN ('waiting', 'delivered', 'running', 'parked', 'approved', 'done', 'failed', 'denied', 'expired', 'cancelled')),
     attempt           INTEGER NOT NULL DEFAULT 0,
     instance          TEXT CHECK (length(instance) <= 128),
     run_token_hash    TEXT CHECK (length(run_token_hash) <= 64),
@@ -96,7 +96,8 @@ CREATE TABLE peer_requests (
     allowance_usd     REAL NOT NULL DEFAULT 10 CHECK (allowance_usd >= 0),
     allowance_seconds INTEGER NOT NULL DEFAULT 7200 CHECK (allowance_seconds >= 0),
     prompt_id         TEXT CHECK (length(prompt_id) <= 128),
-    CHECK ((expires_at IS NULL) = (state IN ('done', 'failed', 'denied', 'expired'))),
+    repo              TEXT CHECK (length(repo) <= 64),
+    CHECK ((expires_at IS NULL) = (state IN ('done', 'failed', 'denied', 'expired', 'cancelled'))),
     CHECK ((reason IS NOT NULL) = (state = 'failed')),
     CHECK (state <> 'running' OR (instance IS NOT NULL AND run_token_hash IS NOT NULL AND claimed_at IS NOT NULL))
 );
