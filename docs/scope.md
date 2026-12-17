@@ -63,7 +63,7 @@ secrets above.
 Threads first, then attachments, so files belong to a message in a thread
 and are not built twice.
 
-## What this changes in docs/p2p-data-plane.md (for Team Lead)
+## What this changed in docs/p2p-data-plane.md (applied 2026-12-17)
 
 - **Cut phase 4** (live output streamed host to host).
 - **Files belong to thread messages**, not only to a request or a result.
