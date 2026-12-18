@@ -602,8 +602,8 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 		d.refuse(w, http.StatusServiceUnavailable, "whois failed", r, err)
 		return
 	}
-	host, kinds, err := peerdata.Combine(who.Caps)
-	if err != nil || !slices.Contains(kinds, peerdata.KindDeliver) {
+	host, err := who.sender()
+	if err != nil {
 		d.refuse(w, http.StatusForbidden, "no deliver capability towards this host", r, err)
 		return
 	}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -212,6 +213,20 @@ func parseWhoIs(raw []byte) (whoIsAnswer, error) {
 		w.Caps = append(w.Caps, e)
 	}
 	return w, nil
+}
+
+// sender is the one place the data plane decides from the policy who may push
+// here: the peer host the node pushes as, or an error when it may not. Keep
+// every capability check here, so a change of the policy model stays local.
+func (w whoIsAnswer) sender() (string, error) {
+	host, kinds, err := peerdata.Combine(w.Caps)
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(kinds, peerdata.KindDeliver) {
+		return "", fmt.Errorf("%s gives %s no %q kind", peerdata.CapName, w.Node, peerdata.KindDeliver)
+	}
+	return host, nil
 }
 
 // owns reports whether ip is one of the node's tailnet addresses.
