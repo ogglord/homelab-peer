@@ -1,0 +1,25 @@
+# Runs make check (gofmt, sqlc diff, go vet, go test -race) on Go and SQL changes.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install sqlc
+        # Match the sqlc version that generated internal/store/*.gen.go.
+        run: go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
+      - name: Check
+        run: make DEV= check
