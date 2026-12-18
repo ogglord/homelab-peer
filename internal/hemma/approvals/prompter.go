@@ -115,13 +115,25 @@ func promptThread(msgs []peer.ThreadMessage, offered bool) []hemma.PromptMessage
 			selected = filtered
 		}
 	}
+	starterCap := hemma.MaxPromptText
+	if !offered {
+		starters := 0
+		for _, m := range selected {
+			if m.Side == peer.SideStarter {
+				starters++
+			}
+		}
+		if starters > 1 {
+			starterCap = max(hemma.MaxPromptText/starters, 200)
+		}
+	}
 	out := make([]hemma.PromptMessage, 0, len(selected))
 	for _, m := range selected {
 		text := m.Text
 		if m.Side == peer.SideTarget {
 			text = cut16(text, hemma.MaxPromptTargetText)
 		} else if !offered {
-			text = cut16(text, hemma.MaxPromptText)
+			text = cut16(text, starterCap)
 		}
 		out = append(out, hemma.PromptMessage{
 			Seq:  m.Seq,
