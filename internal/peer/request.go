@@ -579,6 +579,11 @@ func (s *Service) WatchRequest(ctx context.Context, c Caller, id string, after i
 			}
 			lastSeq = m.Seq
 		}
+		// Mark the result read before flushing the terminal state frame so a
+		// caller that closes the stream and checks its inbox immediately sees it.
+		if r.State.Terminal() && markRead && r.Sender == c.Host && ctx.Err() == nil {
+			_ = s.st.MarkRequestResultRead(ctx, id, c.Host)
+		}
 		k := stateKey(r)
 		if !emittedState || k != lastKey {
 			if err := onState(r); err != nil {
@@ -588,11 +593,6 @@ func (s *Service) WatchRequest(ctx context.Context, c Caller, id string, after i
 			emittedState = true
 		}
 		if r.State.Terminal() {
-			if markRead && r.Sender == c.Host {
-				// Use WithoutCancel: the client may close the stream as soon as
-				// it reads the terminal frame above.
-				_ = s.st.MarkRequestResultRead(context.WithoutCancel(ctx), id, c.Host)
-			}
 			s.changed(id)
 			return nil
 		}
