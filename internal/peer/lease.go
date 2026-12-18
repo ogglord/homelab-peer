@@ -41,6 +41,7 @@ type HelloIn struct {
 	Version                 string   // the listener's build commit
 	Description             string   // short line on what this host is for; "" when unset
 	DataAddr                string   // optional tailnet IPv4 reported by the HA add-on's tailscaled
+	ConnAddr                string   // the address the hello came from; the data address unless DataAddr is set
 	Data                    DataCaps // data-plane capabilities reported by the listener
 }
 
@@ -76,6 +77,8 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 			return HelloResult{}, invalid("data_addr must be a valid IP address")
 		}
 		dataAddr = addr.Unmap().String()
+	} else {
+		dataAddr = in.ConnAddr
 	}
 	data, err := validateDataCaps(in.Data)
 	if err != nil {
@@ -86,7 +89,7 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 	if err != nil {
 		return HelloResult{}, err
 	}
-	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200), dataAddr, data) {
+	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200), dataAddr, in.ConnAddr, data) {
 		return HelloResult{}, ErrSuperseded
 	}
 
@@ -226,6 +229,9 @@ func (s *Service) Sweep(ctx context.Context, now time.Time) (int, error) {
 		} else {
 			tr = trExpireTurn
 			spec = TurnEndSpec{ID: r.ID, Outcome: TurnExpired, MarkDelivered: true, Now: now}
+			if r.State == ReqReceiving {
+				spec.Summary = "the starter's files did not all reach " + r.Target + " before the turn's deadline"
+			}
 		}
 		spec.DueBy = &now
 		won, err := s.transitionEndTurn(ctx, tr, spec)

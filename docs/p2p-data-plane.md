@@ -3,7 +3,7 @@ title: The hub stays the control plane; hosts push data to each other over the t
 date: 2026-12-17
 module: internal/peer, internal/peerclient, cmd/peer
 tags: [peer, tailscale, files, data-plane, design]
-status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; threads designed 2026-12-18 in docs/threads.md; nothing built; open points at the end
+status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; threads designed 2026-12-18 in docs/threads.md; phase 0 built 2026-12-18, phase 1 built 2026-12-18 ("Phase 1 as built"); open points at the end
 ---
 
 # The hub stays the control plane; hosts push data to each other
@@ -578,6 +578,45 @@ These came up when the plan was matched to `docs/scope.md` (2026-12-17):
 
 What is left to check is under "Not verified", and is checked while
 building.
+
+## Phase 1 as built
+
+Built 2026-12-18. Where it differs from the plan above, or settles what the
+plan left open:
+
+- **Who receives.** A listener run with `--claude` and without
+  `--data-addr-socket` opens the data port and says `files`. It binds the
+  address the hub sees it at (`GET /peer/identity`, `data_addr`), only when
+  that is a tailnet IPv4 address, never `0.0.0.0`. The HA add-on does not
+  receive (phase 3). Every listener with a spool pushes.
+- **Files only on message 1.** `peer send request --file PATH` (repeatable).
+  `peer reply --file` is not built: a reply carries text only.
+- **The hub refuses** files to itself, to a target whose listener has not
+  said `files` (`files_unsupported`), and from a host whose own listener is
+  not connected (`no_file_pusher`): the copy would never leave the spool.
+- **Where the bytes wait.** The spool is `$XDG_RUNTIME_DIR/peer/spool` (a
+  user), `/run/peer/spool` (root), `$TMPDIR/peer/spool` (macOS); the CLI and
+  the listener must run as the same user. The quarantine is
+  `<state>/files/in/<thread>/<seq>-<sha256>`. The claim moves a turn's files
+  to `<run dir>/.peer/in/<thread>/<seq>/<name>`, in the worktree, or in the
+  shared run directory on a host without `--checkout`, and adds `/.peer/` to
+  the checkout's `info/exclude`. The envelope lists them under "Files".
+- **Turn states.** `receiving` until every file is `received`, then
+  `waiting` with the turn's deadline kept. A `hash_mismatch` from the
+  receiver, or a `missing` or `refused` from the pusher, ends the turn
+  `failed: file_failed`; a turn that ends any other way while `receiving`
+  sends a drop to both listeners, which delete their copies.
+- **Data port answers.** 404 for anything not announced to that caller
+  (unknown, another host, another address, expired), 403 without a tailnet
+  node or `deliver`, 400 for a wrong length or a cut transfer, 409 when the
+  same file is in flight, 503 over the concurrency limits or when WhoIs
+  fails, 507 over the quarantine limit, 422 for other bytes than announced
+  (deleted at once), 200 once the file is in the quarantine, again too.
+- **WhoIs is asked on every push**, not cached. A cache is not needed at 4
+  pushes at once.
+- **Firewalls.** homelab's `inet homelab_host` input chain accepts all of
+  `tailscale0`, and devbox's `INPUT` policy is accept, so neither needed a
+  change.
 
 ## Related
 

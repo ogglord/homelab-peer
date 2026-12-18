@@ -220,6 +220,17 @@ func (q *Queries) CountThreadMessagesByIDs(ctx context.Context, ids interface{})
 	return items, nil
 }
 
+const countUnreceivedPeerFiles = `-- name: CountUnreceivedPeerFiles :one
+SELECT COUNT(*) FROM peer_files WHERE thread_id = ? AND state <> 'received'
+`
+
+func (q *Queries) CountUnreceivedPeerFiles(ctx context.Context, threadID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countUnreceivedPeerFiles, threadID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteMeta = `-- name: DeleteMeta :exec
 DELETE FROM meta WHERE key = ?
 `
@@ -299,6 +310,34 @@ func (q *Queries) GetMeta(ctx context.Context, key string) (string, error) {
 	var value string
 	err := row.Scan(&value)
 	return value, err
+}
+
+const getPeerFile = `-- name: GetPeerFile :one
+SELECT thread_id, seq, name, size, sha256, from_host, to_host, state, created_at, received_at FROM peer_files WHERE thread_id = ? AND seq = ? AND sha256 = ?
+`
+
+type GetPeerFileParams struct {
+	ThreadID string
+	Seq      int64
+	Sha256   string
+}
+
+func (q *Queries) GetPeerFile(ctx context.Context, arg GetPeerFileParams) (PeerFile, error) {
+	row := q.db.QueryRowContext(ctx, getPeerFile, arg.ThreadID, arg.Seq, arg.Sha256)
+	var i PeerFile
+	err := row.Scan(
+		&i.ThreadID,
+		&i.Seq,
+		&i.Name,
+		&i.Size,
+		&i.Sha256,
+		&i.FromHost,
+		&i.ToHost,
+		&i.State,
+		&i.CreatedAt,
+		&i.ReceivedAt,
+	)
+	return i, err
 }
 
 const getPeerHost = `-- name: GetPeerHost :one
@@ -507,6 +546,39 @@ func (q *Queries) GrantPeerRequest(ctx context.Context, arg GrantPeerRequestPara
 	return result.RowsAffected()
 }
 
+const insertPeerFile = `-- name: InsertPeerFile :exec
+
+INSERT INTO peer_files (thread_id, seq, name, size, sha256, from_host, to_host, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertPeerFileParams struct {
+	ThreadID  string
+	Seq       int64
+	Name      string
+	Size      int64
+	Sha256    string
+	FromHost  string
+	ToHost    string
+	CreatedAt int64
+}
+
+// Files (peer_files): names, sizes and hashes of the files a starter
+// message carries; the bytes go from host to host.
+func (q *Queries) InsertPeerFile(ctx context.Context, arg InsertPeerFileParams) error {
+	_, err := q.db.ExecContext(ctx, insertPeerFile,
+		arg.ThreadID,
+		arg.Seq,
+		arg.Name,
+		arg.Size,
+		arg.Sha256,
+		arg.FromHost,
+		arg.ToHost,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const insertPeerMessage = `-- name: InsertPeerMessage :one
 INSERT INTO peer_messages (id, kind, request_id, sender, target, phase, body, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -594,7 +666,7 @@ type InsertPeerRequestParams struct {
 // from-states as a JSON array (from internal/peer/lifecycle.go; sqlc.slice
 // mis-numbers parameters after it). ClosePeerThread and EndPeerTurn (for
 // child threads) are the only statements that write an ended state.
-// A request (thread) as sent (waiting).
+// A request (thread) as sent (waiting, or receiving while its files arrive).
 func (q *Queries) InsertPeerRequest(ctx context.Context, arg InsertPeerRequestParams) error {
 	_, err := q.db.ExecContext(ctx, insertPeerRequest,
 		arg.ID,
@@ -785,6 +857,59 @@ func (q *Queries) ListDuePeerRequests(ctx context.Context, deadlineAt *int64) ([
 			&i.DecidedScope,
 			&i.DecidedDecision,
 			&i.RequireApproval,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenPeerFilesForHost = `-- name: ListOpenPeerFilesForHost :many
+SELECT f.thread_id, f.seq, f.name, f.size, f.sha256, f.from_host, f.to_host, r.deadline_at
+FROM peer_files f JOIN peer_requests r ON r.id = f.thread_id
+WHERE r.state = 'receiving' AND f.state = 'pending'
+  AND (f.from_host = ?1 OR f.to_host = ?1)
+ORDER BY r.created_at, f.thread_id, f.seq, f.name
+`
+
+type ListOpenPeerFilesForHostRow struct {
+	ThreadID   string
+	Seq        int64
+	Name       string
+	Size       int64
+	Sha256     string
+	FromHost   string
+	ToHost     string
+	DeadlineAt *int64
+}
+
+// The pending files host pushes or receives, of threads still receiving
+// them, with the turn's deadline.
+func (q *Queries) ListOpenPeerFilesForHost(ctx context.Context, host string) ([]ListOpenPeerFilesForHostRow, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenPeerFilesForHost, host)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenPeerFilesForHostRow
+	for rows.Next() {
+		var i ListOpenPeerFilesForHostRow
+		if err := rows.Scan(
+			&i.ThreadID,
+			&i.Seq,
+			&i.Name,
+			&i.Size,
+			&i.Sha256,
+			&i.FromHost,
+			&i.ToHost,
+			&i.DeadlineAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1381,6 +1506,44 @@ func (q *Queries) ListRecentPeerOutcomes(ctx context.Context, limit int64) ([]Pe
 	return items, nil
 }
 
+const listThreadFiles = `-- name: ListThreadFiles :many
+SELECT thread_id, seq, name, size, sha256, from_host, to_host, state, created_at, received_at FROM peer_files WHERE thread_id = ? ORDER BY seq, name
+`
+
+func (q *Queries) ListThreadFiles(ctx context.Context, threadID string) ([]PeerFile, error) {
+	rows, err := q.db.QueryContext(ctx, listThreadFiles, threadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PeerFile
+	for rows.Next() {
+		var i PeerFile
+		if err := rows.Scan(
+			&i.ThreadID,
+			&i.Seq,
+			&i.Name,
+			&i.Size,
+			&i.Sha256,
+			&i.FromHost,
+			&i.ToHost,
+			&i.State,
+			&i.CreatedAt,
+			&i.ReceivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listThreadMessages = `-- name: ListThreadMessages :many
 SELECT thread_id, seq, side, text, turn_outcome, turn_reason, created_at, delivered_at, read_at FROM peer_thread_messages WHERE thread_id = ? ORDER BY seq
 `
@@ -1641,6 +1804,27 @@ type MarkPeerRequestResultReadParams struct {
 func (q *Queries) MarkPeerRequestResultRead(ctx context.Context, arg MarkPeerRequestResultReadParams) error {
 	_, err := q.db.ExecContext(ctx, markPeerRequestResultRead, arg.RequestID, arg.Target)
 	return err
+}
+
+const markPeerThreadReceived = `-- name: MarkPeerThreadReceived :execrows
+UPDATE peer_requests SET state = 'waiting', updated_at = ?1
+WHERE id = ?2 AND state IN (SELECT value FROM json_each(?3))
+`
+
+type MarkPeerThreadReceivedParams struct {
+	Now        int64
+	ID         string
+	FromStates interface{}
+}
+
+// receiving -> waiting once every file is in. Keeps deadline_at: the files
+// and the queue share one 24 h window.
+func (q *Queries) MarkPeerThreadReceived(ctx context.Context, arg MarkPeerThreadReceivedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markPeerThreadReceived, arg.Now, arg.ID, arg.FromStates)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const markStarterMessagesDelivered = `-- name: MarkStarterMessagesDelivered :execrows
@@ -2022,6 +2206,34 @@ type SetMetaParams struct {
 func (q *Queries) SetMeta(ctx context.Context, arg SetMetaParams) error {
 	_, err := q.db.ExecContext(ctx, setMeta, arg.Key, arg.Value)
 	return err
+}
+
+const setPeerFileState = `-- name: SetPeerFileState :execrows
+UPDATE peer_files SET state = ?1, received_at = ?2
+WHERE thread_id = ?3 AND seq = ?4 AND sha256 = ?5 AND state = 'pending'
+`
+
+type SetPeerFileStateParams struct {
+	State      string
+	ReceivedAt *int64
+	ThreadID   string
+	Seq        int64
+	Sha256     string
+}
+
+// pending -> received or failed, once.
+func (q *Queries) SetPeerFileState(ctx context.Context, arg SetPeerFileStateParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setPeerFileState,
+		arg.State,
+		arg.ReceivedAt,
+		arg.ThreadID,
+		arg.Seq,
+		arg.Sha256,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setPeerRequestNotified = `-- name: SetPeerRequestNotified :execrows

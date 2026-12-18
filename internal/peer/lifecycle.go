@@ -16,6 +16,8 @@ type transitionName string
 
 const (
 	trSend         transitionName = "send"
+	trReceived     transitionName = "received"
+	trFileFail     transitionName = "file_fail"
 	trDeliver      transitionName = "deliver"
 	trRequeue      transitionName = "requeue"
 	trClaim        transitionName = "claim"
@@ -43,21 +45,23 @@ type transitionDef struct {
 // states, PrunePeerRequests, ClearPeerRequestGrants and every compare-and-set
 // from-list read this table.
 var lifecycleTable = []transitionDef{
-	{trSend, nil, []RequestState{ReqWaiting}},
+	{trSend, nil, []RequestState{ReqWaiting, ReqReceiving}},
+	{trReceived, []RequestState{ReqReceiving}, []RequestState{ReqWaiting}},
+	{trFileFail, []RequestState{ReqReceiving}, []RequestState{ReqIdle, ReqClosed}},
 	{trDeliver, []RequestState{ReqWaiting, ReqApproved}, []RequestState{ReqDelivered}},
 	{trRequeue, []RequestState{ReqDelivered}, []RequestState{ReqWaiting, ReqApproved}},
 	{trClaim, []RequestState{ReqWaiting, ReqDelivered, ReqApproved}, []RequestState{ReqRunning}},
 	{trPark, []RequestState{ReqRunning}, []RequestState{ReqParked}},
 	{trResult, []RequestState{ReqRunning}, []RequestState{ReqIdle, ReqWaiting, ReqClosed}},
 	{trLose, []RequestState{ReqRunning}, []RequestState{ReqIdle, ReqWaiting, ReqClosed}},
-	{trRejectGate, []RequestState{ReqWaiting, ReqDelivered}, []RequestState{ReqIdle, ReqClosed}},
+	{trRejectGate, []RequestState{ReqReceiving, ReqWaiting, ReqDelivered}, []RequestState{ReqIdle, ReqClosed}},
 	{trApprove, []RequestState{ReqParked}, []RequestState{ReqApproved}},
 	{trDeny, []RequestState{ReqParked}, []RequestState{ReqIdle, ReqWaiting, ReqClosed}},
-	{trExpireTurn, []RequestState{ReqWaiting, ReqDelivered, ReqParked, ReqApproved}, []RequestState{ReqIdle, ReqClosed}},
-	{trReply, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved}},
-	{trClose, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqClosed}},
-	{trCancel, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqCancelled}},
-	{trExpireThread, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqExpired}},
+	{trExpireTurn, []RequestState{ReqReceiving, ReqWaiting, ReqDelivered, ReqParked, ReqApproved}, []RequestState{ReqIdle, ReqClosed}},
+	{trReply, []RequestState{ReqReceiving, ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqReceiving, ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved}},
+	{trClose, []RequestState{ReqReceiving, ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqClosed}},
+	{trCancel, []RequestState{ReqReceiving, ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqCancelled}},
+	{trExpireThread, []RequestState{ReqReceiving, ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqExpired}},
 }
 
 var (
@@ -171,6 +175,9 @@ func (s *Service) applyEffects(ctx context.Context, rep transitionReport) {
 		case rep.to == ReqExpired || rep.turnOutcome == TurnExpired:
 			s.withdraw(ctx, rep.req, WithdrawExpired)
 		}
+	}
+	if rep.from == ReqReceiving && rep.to != ReqReceiving && rep.to != ReqWaiting {
+		s.dropFiles(ctx, rep.req)
 	}
 	if rep.to.Terminal() {
 		s.broker.publishCancel(rep.req.Target, rep.req.ID)

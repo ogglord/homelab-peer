@@ -71,6 +71,7 @@
       </div>
       {{range .Messages}}
         <div class="muted" style="margin-top:4px;white-space:pre-wrap"><strong>#{{.Seq}} {{.Side}}</strong>{{if .TurnOutcome}} ({{.TurnOutcome}}{{if .TurnReason}}: {{.TurnReason}}{{end}}){{end}}{{if not .ReadAt.IsZero}} · read{{else if not .DeliveredAt.IsZero}} · delivered{{else}} · sent{{end}}: {{.Text}}</div>
+        {{range .Files}}<div class="muted mono" style="margin-left:12px">{{.Name}} · {{.Size}} B · sha256 {{short 12 .SHA256}} · {{.State}}</div>{{end}}
       {{end}}
     </li>
   {{end}}

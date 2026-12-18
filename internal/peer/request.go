@@ -20,12 +20,15 @@ import (
 	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
-// RequestState is where a thread is in its lifecycle. Open states are waiting,
-// delivered, running, parked, approved, and idle; ended states are closed,
-// cancelled, and expired.
+// RequestState is where a thread is in its lifecycle. Open states are
+// receiving, waiting, delivered, running, parked, approved, and idle; ended
+// states are closed, cancelled, and expired.
 type RequestState string
 
 const (
+	// ReqReceiving: the starter message's files are on their way to the
+	// target; the turn waits in the queue once every one is in.
+	ReqReceiving RequestState = "receiving"
 	ReqWaiting   RequestState = "waiting"
 	ReqDelivered RequestState = "delivered"
 	ReqRunning   RequestState = "running"
@@ -67,6 +70,8 @@ const (
 	FailNoOutput       FailReason = "no_output"
 	FailInvalidOutput  FailReason = "invalid_output"
 	FailGateUnverified FailReason = "gate_unverified"
+	// Set by the hub when a starter message's file could not be delivered.
+	FailFileFailed FailReason = "file_failed"
 )
 
 func listenerReason(r FailReason) bool {
@@ -142,6 +147,7 @@ type ThreadMessage struct {
 	CreatedAt   time.Time
 	DeliveredAt time.Time
 	ReadAt      time.Time
+	Files       []File // a starter message's files
 }
 
 // Request is one peer thread row. Zero times and empty strings mean none.
@@ -388,7 +394,13 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 		Turn: 1, ParentID: parent, RequireApproval: in.RequireApproval,
 		DeadlineAt: now.Add(QueueTTL), ClosesAt: now.Add(ThreadTTL), CreatedAt: now, UpdatedAt: now,
 	}
-	prev, existing, err := s.st.CreateRequest(ctx, r)
+	if len(in.Files) > 0 {
+		if err := s.checkSendFiles(c, in); err != nil {
+			return SendResult{}, err
+		}
+		r.State = ReqReceiving
+	}
+	prev, existing, err := s.st.CreateRequest(ctx, r, in.Files)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -410,6 +422,8 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 		s.failGateUnverified(ctx, r.ID)
 	case r.RequireApproval && s.broker.lacksRequireApproval(r.Target):
 		s.failUnsupportedRequireApproval(ctx, r.ID, r.Target)
+	case r.State == ReqReceiving:
+		s.offerFiles(ctx, r.Target)
 	default:
 		s.broker.publishRequest(r)
 	}

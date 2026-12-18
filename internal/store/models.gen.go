@@ -9,6 +9,19 @@ type Meta struct {
 	Value string
 }
 
+type PeerFile struct {
+	ThreadID   string
+	Seq        int64
+	Name       string
+	Size       int64
+	Sha256     string
+	FromHost   string
+	ToHost     string
+	State      string
+	CreatedAt  int64
+	ReceivedAt *int64
+}
+
 type PeerHost struct {
 	Name              string
 	Instance          string

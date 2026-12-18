@@ -22,6 +22,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 )
 
 // DataCaps is what a listener reports it can do on the data plane.
@@ -76,6 +78,9 @@ type Send struct {
 	Repo            string `json:"repo,omitempty"`             // request only
 	RequireApproval bool   `json:"require_approval,omitempty"` // request only
 	RequestID       string `json:"request_id,omitempty"`
+	// Files go with a request; their bytes are pushed by this host's
+	// listener from the spool (SpoolFiles).
+	Files []peerdata.File `json:"files,omitempty"`
 }
 
 type SendResult struct {
@@ -283,6 +288,49 @@ type ThreadMessage struct {
 	CreatedAt   time.Time  `json:"created_at"`
 	DeliveredAt *time.Time `json:"delivered_at,omitempty"`
 	ReadAt      *time.Time `json:"read_at,omitempty"`
+	Files       []FileInfo `json:"files,omitempty"`
+}
+
+// FileInfo is one file of a starter message as the hub records it.
+type FileInfo struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+	State  string `json:"state"` // pending, received or failed
+}
+
+// FileFrame is a file event on the listener's stream (`event: file`): the
+// hub announcing a file this host receives, releasing one it pushes, or
+// (Drop) telling it to forget one.
+type FileFrame struct {
+	ThreadID  string    `json:"thread_id"`
+	Seq       int64     `json:"seq"`
+	Name      string    `json:"name"`
+	Size      int64     `json:"size"`
+	SHA256    string    `json:"sha256"`
+	From      string    `json:"from"`
+	FromAddr  string    `json:"from_addr,omitempty"`
+	To        string    `json:"to"`
+	ToAddr    string    `json:"to_addr,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Drop      bool      `json:"drop,omitempty"`
+}
+
+// File report states (ReportFile).
+const (
+	FileReceived     = "received"
+	FileHashMismatch = "hash_mismatch"
+	FileMissing      = "missing"
+	FileRefused      = "refused"
+)
+
+// ReportFile tells the hub what became of one file: this host received it
+// or got other bytes (its receiver), or its copy is gone or the receiver
+// refused this host (its pusher).
+func (c *Client) ReportFile(ctx context.Context, threadID string, seq int64, sha256, state string) error {
+	return c.do(ctx, http.MethodPost, "/peer/files/report", map[string]any{
+		"thread_id": threadID, "seq": seq, "sha256": sha256, "state": state,
+	}, nil)
 }
 
 type Request struct {

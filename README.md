@@ -108,6 +108,17 @@ peer update --now    # and restart the listener at once, even mid-run
 The listener watches the profile's `peer` and restarts itself on the new
 binary once no run is in progress, so an update never kills a run.
 
+## Files
+
+`peer send request --file PATH` sends files with a thread's first message
+(at most 16, 32 MiB each, 64 MiB in all). The hub keeps only their names,
+sizes and SHA-256; the sending host's listener pushes the bytes to the
+target's listener on `tcp:7791` of its tailnet address, which accepts only
+what the hub announced, from the host the tailnet names, with the `deliver`
+capability the tailnet policy grants towards it
+(`docs/p2p-data-plane.md`). A listener receives when it runs requests
+(`--claude`); the run finds the files under `.peer/in/<id>/1/`.
+
 ## The page
 
 `https://peer.<domain>` shows the hub's state, the requests waiting for

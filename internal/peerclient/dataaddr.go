@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 )
 
 var (
@@ -86,8 +88,26 @@ func DataAddrFromSocket(ctx context.Context, socket string) string {
 // `tailscale whois --json` on macOS) for addr and returns the resolved node
 // name. When socket is non-empty, that unix socket is used directly.
 func LocalWhoIs(ctx context.Context, socket, addr string) (string, error) {
+	w, err := whoIs(ctx, socket, addr)
+	return w.Node, err
+}
+
+// whoIsAnswer is what the data port needs from a WhoIs answer: the node, its
+// tailnet addresses and the peer capability entries the policy gives it
+// towards this host.
+type whoIsAnswer struct {
+	Node      string
+	Addresses []netip.Prefix
+	Caps      []peerdata.CapEntry
+}
+
+// errUnknownPeer is a WhoIs for an address that is no tailnet node.
+var errUnknownPeer = errors.New("not a tailnet node")
+
+// whoIs asks the local tailscaled who addr (ip or ip:port) is.
+func whoIs(ctx context.Context, socket, addr string) (whoIsAnswer, error) {
 	if addr == "" {
-		return "", errors.New("address is empty")
+		return whoIsAnswer{}, errors.New("address is empty")
 	}
 	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -103,69 +123,106 @@ func LocalWhoIs(ctx context.Context, socket, addr string) (string, error) {
 		}
 		return whoIsSocket(tctx, s, addr)
 	}
-	return "", errors.New("tailscaled socket not found")
+	return whoIsAnswer{}, errors.New("tailscaled socket not found")
 }
 
-func whoIsSocket(ctx context.Context, socket, addr string) (string, error) {
+func whoIsSocket(ctx context.Context, socket, addr string) (whoIsAnswer, error) {
 	hc := unixClient(socket)
 	defer hc.CloseIdleConnections()
 	u := "http://local-tailscaled.sock/localapi/v0/whois?addr=" + url.QueryEscape(addr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", err
+		return whoIsAnswer{}, err
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", err
+		return whoIsAnswer{}, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return whoIsAnswer{}, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return whoIsAnswer{}, errUnknownPeer
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg := strings.TrimSpace(string(body))
 		if msg == "" {
 			msg = resp.Status
 		}
-		return "", fmt.Errorf("localapi whois %d: %s", resp.StatusCode, msg)
+		return whoIsAnswer{}, fmt.Errorf("localapi whois %d: %s", resp.StatusCode, msg)
 	}
-	return parseWhoIsNode(body)
+	return parseWhoIs(body)
 }
 
-func whoIsCLI(ctx context.Context, addr string) (string, error) {
+func whoIsCLI(ctx context.Context, addr string) (whoIsAnswer, error) {
 	out, err := exec.CommandContext(ctx, "tailscale", "whois", "--json", addr).Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			if msg := strings.TrimSpace(string(ee.Stderr)); msg != "" {
-				return "", fmt.Errorf("tailscale whois: %s", msg)
+			msg := strings.TrimSpace(string(ee.Stderr))
+			if strings.Contains(msg, "not found") || strings.Contains(msg, "no match") {
+				return whoIsAnswer{}, errUnknownPeer
+			}
+			if msg != "" {
+				return whoIsAnswer{}, fmt.Errorf("tailscale whois: %s", msg)
 			}
 		}
-		return "", fmt.Errorf("tailscale whois: %w", err)
+		return whoIsAnswer{}, fmt.Errorf("tailscale whois: %w", err)
 	}
-	return parseWhoIsNode(out)
+	return parseWhoIs(out)
 }
 
-func parseWhoIsNode(raw []byte) (string, error) {
+func parseWhoIs(raw []byte) (whoIsAnswer, error) {
 	var res struct {
 		Node *struct {
-			ComputedName string `json:"ComputedName"`
-			Name         string `json:"Name"`
+			ComputedName string   `json:"ComputedName"`
+			Name         string   `json:"Name"`
+			Addresses    []string `json:"Addresses"`
 		} `json:"Node"`
+		CapMap map[string][]json.RawMessage `json:"CapMap"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return "", fmt.Errorf("decode whois: %w", err)
+		return whoIsAnswer{}, fmt.Errorf("decode whois: %w", err)
 	}
 	if res.Node == nil {
-		return "", errors.New("whois returned no node")
+		return whoIsAnswer{}, errUnknownPeer
 	}
-	name := strings.TrimSuffix(res.Node.ComputedName, ".")
-	if name == "" {
-		name = strings.TrimSuffix(res.Node.Name, ".")
+	var w whoIsAnswer
+	w.Node = strings.TrimSuffix(res.Node.ComputedName, ".")
+	if w.Node == "" {
+		w.Node = strings.TrimSuffix(res.Node.Name, ".")
 	}
-	if name == "" {
-		return "", errors.New("whois returned empty node name")
+	if w.Node == "" {
+		return whoIsAnswer{}, errors.New("whois returned empty node name")
 	}
-	return name, nil
+	for _, a := range res.Node.Addresses {
+		if p, err := netip.ParsePrefix(a); err == nil {
+			w.Addresses = append(w.Addresses, p)
+		}
+	}
+	for _, raw := range res.CapMap[peerdata.CapName] {
+		var e peerdata.CapEntry
+		if err := json.Unmarshal(raw, &e); err != nil {
+			return whoIsAnswer{}, fmt.Errorf("decode %s: %w", peerdata.CapName, err)
+		}
+		w.Caps = append(w.Caps, e)
+	}
+	return w, nil
+}
+
+// owns reports whether ip is one of the node's tailnet addresses.
+func (w whoIsAnswer) owns(ip string) bool {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	a = a.Unmap()
+	for _, p := range w.Addresses {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }

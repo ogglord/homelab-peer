@@ -1,6 +1,10 @@
 package peer
 
-import "time"
+import (
+	"time"
+
+	"github.com/ogglord/homelab-peer/internal/peerdata"
+)
 
 // Wire types of the agent operations.
 
@@ -35,6 +39,22 @@ type sendBody struct {
 	Text            string `json:"text,omitempty"`
 	Repo            string `json:"repo,omitempty"`
 	RequireApproval bool   `json:"require_approval,omitempty"`
+	// Files go with a request: name, size and sha256 each (docs/p2p-data-plane.md).
+	Files []peerdata.File `json:"files,omitempty"`
+}
+
+type fileReportBody struct {
+	ThreadID string `json:"thread_id"`
+	Seq      int64  `json:"seq"`
+	SHA256   string `json:"sha256"`
+	State    string `json:"state"`
+}
+
+type fileJSON struct {
+	Name   string    `json:"name"`
+	Size   int64     `json:"size"`
+	SHA256 string    `json:"sha256"`
+	State  FileState `json:"state"`
 }
 
 type sendResultJSON struct {
@@ -99,6 +119,7 @@ type threadMessageJSON struct {
 	CreatedAt   time.Time    `json:"created_at"`
 	DeliveredAt *time.Time   `json:"delivered_at,omitempty"`
 	ReadAt      *time.Time   `json:"read_at,omitempty"`
+	Files       []fileJSON   `json:"files,omitempty"`
 }
 
 type parkBody struct {
@@ -308,6 +329,9 @@ func threadMessageOut(m ThreadMessage) threadMessageJSON {
 	out := threadMessageJSON{
 		Seq: m.Seq, Side: m.Side, Text: m.Text, CreatedAt: m.CreatedAt,
 		DeliveredAt: timeOut(m.DeliveredAt), ReadAt: timeOut(m.ReadAt),
+	}
+	for _, f := range m.Files {
+		out.Files = append(out.Files, fileJSON{Name: f.Name, Size: f.Size, SHA256: f.SHA256, State: f.State})
 	}
 	if m.TurnOutcome != "" {
 		o := m.TurnOutcome

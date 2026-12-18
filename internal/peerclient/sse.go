@@ -137,12 +137,12 @@ func (c *Client) openSSE(ctx context.Context, path string, idle time.Duration, o
 }
 
 // StreamWithCancel opens the caller's message stream for instance after cursor
-// and calls onMessage, onRequest, and onCancel (each when set) until the stream
+// and calls onMessage, onRequest, onCancel and onFile (each when set) until the stream
 // ends. opened runs once the hub answered 200. A stream silent for longer than
 // idle (the hub pings every 20 s) is treated as dead. It returns nil when the
 // hub closed the stream cleanly, a *StreamError for the hub's error frame, a
 // *Problem when the hub refused the stream, or the read error.
-func (c *Client) StreamWithCancel(ctx context.Context, instance string, after int64, idle time.Duration, opened func(), onMessage func(Message) error, onRequest func(RequestFrame) error, onCancel func(string) error) error {
+func (c *Client) StreamWithCancel(ctx context.Context, instance string, after int64, idle time.Duration, opened func(), onMessage func(Message) error, onRequest func(RequestFrame) error, onCancel func(string) error, onFile func(FileFrame)) error {
 	q := url.Values{"instance": {instance}, "after": {strconv.FormatInt(after, 10)}}
 	return c.openSSE(ctx, "/peer/stream?"+q.Encode(), idle, opened, func(f frame) error {
 		switch f.event {
@@ -177,6 +177,15 @@ func (c *Client) StreamWithCancel(ctx context.Context, instance string, after in
 			if c.RequestID != "" {
 				return onCancel(c.RequestID)
 			}
+		case "file":
+			if onFile == nil {
+				return nil
+			}
+			var ff FileFrame
+			if err := json.Unmarshal([]byte(f.data), &ff); err != nil {
+				return fmt.Errorf("undecodable file frame: %w", err)
+			}
+			onFile(ff)
 		}
 		return nil
 	})

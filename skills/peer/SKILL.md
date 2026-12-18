@@ -20,6 +20,7 @@ this host's listener runs is fine.
 | --- | --- |
 | See which hosts are up, busy, and what they do | `peer hosts` |
 | Start a thread on another host | `peer send request --target <host> [--repo <name>] [--require-approval] --wait - <<'EOF'` … `EOF` |
+| Send files with the thread's first message (devbox, homelab) | `peer send request --target <host> --file <path> [--file <path>] …` |
 | Reply in an open thread (resumes the target's Claude session) | `peer reply <id> [--wait] [--return-on-park] - <<'EOF'` … `EOF` |
 | Close a thread when the job is done (frees target worktree) | `peer close <id>` (or `peer cancel <id>`) |
 | Tell a host where something stands | `peer send status --target <host> --phase info\|started\|progress\|blocked\|done\|failed "<text>"` |
@@ -56,6 +57,13 @@ Requests sent to this host are run by its listener, not this session.
   every other option, validates the result and masks secrets in its output.
   It needs no approval. Never ask it to restart or update its own add-on
   (`ha_agent`): that kills the run, and the owner does it in HA.
+- `--file` sends a file with the first message: at most 16 files, 32 MiB
+  each, 64 MiB in all. This host's listener pushes it straight to the target's
+  listener, which checks its SHA-256; the turn waits in `receiving` until all
+  arrive, and fails `file_failed` if one cannot. The target's run finds them
+  under `.peer/in/<id>/1/`. Only hosts whose listener says `files` in `peer
+  hosts` receive files (not the Home Assistant box yet), and this host's
+  listener must be running. Replies carry no files.
 - `--wait` is a boolean flag (default timeout 10m; change it with `--timeout`,
   never `--wait 8m`). It streams state changes and linked progress notes as
   they happen (JSON lines with `--json`), marks the target's messages read, and

@@ -160,6 +160,52 @@ func TestLifecycleTransitionTable(t *testing.T) {
 				}
 			},
 		},
+		trReceived: {
+			allow: func(t *testing.T, e env) {
+				h.connect(t, e.target, e.inst, true)
+				h.connect(t, homelab, "homelab-lc", false)
+				h.sendFiles(t, e.id, e.target.Host, fileA)
+				h.report(t, e.target, e.id, fileA, ReportReceived)
+				if r := h.req(t, e.id); r.State != ReqWaiting {
+					t.Fatalf("received: %s", r.State)
+				}
+			},
+			deny: func(t *testing.T, e env) {
+				h.connect(t, e.target, e.inst, true)
+				h.connect(t, homelab, "homelab-lc", false)
+				h.sendFiles(t, e.id, e.target.Host, fileA)
+				if _, err := h.svc.Close(ctx, homelab, e.id); err != nil {
+					t.Fatal(err)
+				}
+				h.report(t, e.target, e.id, fileA, ReportReceived)
+				if r := h.req(t, e.id); r.State != ReqClosed {
+					t.Fatalf("received after close: %s", r.State)
+				}
+			},
+		},
+		trFileFail: {
+			allow: func(t *testing.T, e env) {
+				h.connect(t, e.target, e.inst, true)
+				h.connect(t, homelab, "homelab-lc", false)
+				h.sendFiles(t, e.id, e.target.Host, fileA)
+				h.report(t, e.target, e.id, fileA, ReportHashMismatch)
+				if r := h.req(t, e.id); r.State != ReqIdle || r.Reason != FailFileFailed {
+					t.Fatalf("file_fail: %+v", r)
+				}
+			},
+			deny: func(t *testing.T, e env) {
+				h.connect(t, e.target, e.inst, true)
+				h.connect(t, homelab, "homelab-lc", false)
+				h.sendFiles(t, e.id, e.target.Host, fileA)
+				if _, err := h.svc.Cancel(ctx, homelab, e.id); err != nil {
+					t.Fatal(err)
+				}
+				h.report(t, homelab, e.id, fileA, ReportMissing)
+				if r := h.req(t, e.id); r.State != ReqCancelled {
+					t.Fatalf("file_fail after cancel: %s", r.State)
+				}
+			},
+		},
 		trDeliver: {
 			allow: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)

@@ -84,7 +84,7 @@ SELECT * FROM peer_message_outcomes ORDER BY created_at DESC, sender, id LIMIT ?
 -- mis-numbers parameters after it). ClosePeerThread and EndPeerTurn (for
 -- child threads) are the only statements that write an ended state.
 
--- A request (thread) as sent (waiting).
+-- A request (thread) as sent (waiting, or receiving while its files arrive).
 -- name: InsertPeerRequest :exec
 INSERT INTO peer_requests (id, sender, target, text, repo, state, deadline_at, closes_at, parent_id, require_approval, created_at, updated_at)
 VALUES (sqlc.arg(id), sqlc.arg(sender), sqlc.arg(target), sqlc.arg(text), sqlc.narg(repo), sqlc.arg(state),
@@ -332,6 +332,42 @@ SELECT thread_id, COUNT(*) AS cnt
 FROM peer_thread_messages
 WHERE thread_id IN (SELECT value FROM json_each(sqlc.arg(ids)))
 GROUP BY thread_id;
+
+-- Files (peer_files): names, sizes and hashes of the files a starter
+-- message carries; the bytes go from host to host.
+
+-- name: InsertPeerFile :exec
+INSERT INTO peer_files (thread_id, seq, name, size, sha256, from_host, to_host, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: ListThreadFiles :many
+SELECT * FROM peer_files WHERE thread_id = ? ORDER BY seq, name;
+
+-- name: GetPeerFile :one
+SELECT * FROM peer_files WHERE thread_id = ? AND seq = ? AND sha256 = ?;
+
+-- pending -> received or failed, once.
+-- name: SetPeerFileState :execrows
+UPDATE peer_files SET state = sqlc.arg(state), received_at = sqlc.narg(received_at)
+WHERE thread_id = sqlc.arg(thread_id) AND seq = sqlc.arg(seq) AND sha256 = sqlc.arg(sha256) AND state = 'pending';
+
+-- name: CountUnreceivedPeerFiles :one
+SELECT COUNT(*) FROM peer_files WHERE thread_id = ? AND state <> 'received';
+
+-- The pending files host pushes or receives, of threads still receiving
+-- them, with the turn's deadline.
+-- name: ListOpenPeerFilesForHost :many
+SELECT f.thread_id, f.seq, f.name, f.size, f.sha256, f.from_host, f.to_host, r.deadline_at
+FROM peer_files f JOIN peer_requests r ON r.id = f.thread_id
+WHERE r.state = 'receiving' AND f.state = 'pending'
+  AND (f.from_host = sqlc.arg(host) OR f.to_host = sqlc.arg(host))
+ORDER BY r.created_at, f.thread_id, f.seq, f.name;
+
+-- receiving -> waiting once every file is in. Keeps deadline_at: the files
+-- and the queue share one 24 h window.
+-- name: MarkPeerThreadReceived :execrows
+UPDATE peer_requests SET state = 'waiting', updated_at = sqlc.arg(now)
+WHERE id = sqlc.arg(id) AND state IN (SELECT value FROM json_each(sqlc.arg(from_states)));
 
 -- name: GetMeta :one
 SELECT value FROM meta WHERE key = ?;

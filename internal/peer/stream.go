@@ -42,6 +42,9 @@ type hostStreams struct {
 	description string
 	// dataAddr is the host's effective tailnet data address.
 	dataAddr string
+	// connAddr is the address the current instance's hello came from: the
+	// address its pushes come from.
+	connAddr string
 	// data is the data-plane capabilities reported in the current instance's hello.
 	data DataCaps
 }
@@ -53,12 +56,13 @@ type sub struct {
 	err            error // why done closed; set before close
 }
 
-// item is one pushed frame: a stored message, a request (req set), or a
-// cancel signal (cancelID set).
+// item is one pushed frame: a stored message, a request (req set), a
+// cancel signal (cancelID set), or a file event (file set).
 type item struct {
 	msg      Message
 	req      *Request
 	cancelID string
+	file     *FileFrame
 }
 
 func newBroker(now func() time.Time) *broker {
@@ -69,7 +73,7 @@ func newBroker(now func() time.Time) *broker {
 // already is, closing every stream of another instance, and records whether
 // it reported its gate unverified. It returns false when the instance is
 // older than the current one.
-func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description, dataAddr string, data DataCaps) bool {
+func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description, dataAddr, connAddr string, data DataCaps) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.hosts[host]
@@ -81,7 +85,7 @@ func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnv
 	}
 	h.instance, h.startedAt, h.contact = instance, startedAt, b.now()
 	h.gateUnverified, h.supportsRequireApproval = gateUnverified, supportsRequireApproval
-	h.version, h.description, h.dataAddr, h.data = version, description, dataAddr, data
+	h.version, h.description, h.dataAddr, h.connAddr, h.data = version, description, dataAddr, connAddr, data
 	for s := range h.subs {
 		if s.instance != instance {
 			b.closeLocked(h, s, ErrSuperseded)
@@ -122,6 +126,22 @@ func (b *broker) publish(m Message) { b.push(m.Target, item{msg: m}) }
 func (b *broker) publishRequest(r Request) { b.push(r.Target, item{req: &r}) }
 
 func (b *broker) publishCancel(host, requestID string) { b.push(host, item{cancelID: requestID}) }
+
+// publishFile sends a file event to its pusher and its receiver.
+func (b *broker) publishFile(f FileFrame) {
+	b.push(f.From, item{file: &f})
+	b.push(f.To, item{file: &f})
+}
+
+// connAddr is the address host's current instance said hello from.
+func (b *broker) connAddr(host string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h := b.hosts[host]; h != nil {
+		return h.connAddr
+	}
+	return ""
+}
 
 func (b *broker) push(host string, it item) {
 	b.mu.Lock()
@@ -264,7 +284,7 @@ func (sub *Subscription) Close() { sub.s.broker.unsubscribe(sub.sub) }
 // The live channel was attached before the replay read, so a message
 // committed meanwhile is on both; anything at or below the last emitted
 // sequence is dropped. The replay is plain reads, never a write transaction.
-func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emitRequest func(Request) error, emitCancel func(string) error) error {
+func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emitRequest func(Request) error, emitCancel func(string) error, emitFile func(FileFrame) error) error {
 	defer sub.Close()
 	if hook := sub.s.afterSubscribe; hook != nil {
 		hook()
@@ -304,6 +324,9 @@ func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emit
 			return err
 		}
 	}
+	// This host's file events, and the releases to the senders waiting for
+	// its data address, come through the live channel.
+	sub.s.offerFiles(ctx, sub.sub.host)
 	for {
 		select {
 		case <-ctx.Done():
@@ -322,6 +345,14 @@ func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emit
 			if it.req != nil {
 				if err := pushRequest(*it.req); err != nil {
 					return err
+				}
+				continue
+			}
+			if it.file != nil {
+				if emitFile != nil {
+					if err := emitFile(*it.file); err != nil {
+						return err
+					}
 				}
 				continue
 			}

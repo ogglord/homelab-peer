@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -34,6 +36,9 @@ type Runs struct {
 	RunsDir string
 	// Outbox holds results and parks the hub has not taken yet.
 	Outbox *Outbox
+	// Files, when set, is this listener's data plane: a claim moves the
+	// thread's received files into the run's directory (FilesDir).
+	Files *DataPlane
 	// CanaryRetry is the wait before the canary runs again after an
 	// inconclusive result; it doubles up to MaxCanaryRetry. Zero means
 	// DefaultCanaryRetry.
@@ -204,6 +209,11 @@ func (r *runner) stopRuns(ids []string, terminal bool) {
 		}
 	}
 	r.mu.Unlock()
+	if terminal {
+		for _, id := range ids {
+			r.cfg.Files.forget(id) // received files of a thread that ended before its claim
+		}
+	}
 	if r.cfg.RunsDir != "" && len(cleanup) > 0 {
 		cctx, cancel := context.WithTimeout(context.Background(), resultPostTimeout)
 		defer cancel()
@@ -372,6 +382,11 @@ func (r *runner) finish(ctx context.Context, id, checkout string) {
 		}
 	}
 	err := r.launcher.Forget(dir, id)
+	r.cfg.Files.forget(id)
+	if r.cfg.Files != nil {
+		// Without a worktree the files sit in the shared directory.
+		err = errors.Join(err, removeTaken(dir, id))
+	}
 	if entry != "" {
 		if checkout != "" {
 			err = errors.Join(err, RemoveRunWorktree(ctx, checkout, entry))
@@ -539,6 +554,8 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 		o = Outcome{State: RunParked, Reason: reason, Park: &ParkRecord{Kind: ParkLimit, Reason: reason, At: time.Now().UTC()}}
 	} else if dir, err := r.runDir(ctx, req.ID, checkout); err != nil {
 		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: "preparing the run worktree: " + err.Error()}
+	} else if env.Files, err = r.takeFiles(ctx, dir, checkout, req.ID, claim.Thread); err != nil {
+		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: "the starter's files: " + err.Error()}
 	} else {
 		// Best-effort read receipt as the run starts with the messages in its envelope.
 		_ = r.client.MarkThreadRead(ctx, ref)
@@ -582,4 +599,83 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 		return
 	}
 	log.Info("run finished", "outcome", o.State, "session", o.SessionID, "spent_usd", o.SpentUSD, "used_seconds", o.UsedSeconds)
+}
+
+// filesDirName holds a thread's files in its run's directory:
+// .peer/in/<thread>/<seq>/<name>.
+const filesDirName = ".peer"
+
+// takeFiles moves the files of the turn's new messages from the quarantine
+// into dir/.peer/in/<thread>/<seq>/ and returns them for the envelope, with
+// paths relative to dir. Files of earlier messages (a history after a lost
+// session) are listed when they are still there.
+func (r *runner) takeFiles(ctx context.Context, dir, checkout, id string, t ClaimThread) ([]EnvelopeFile, error) {
+	var out []EnvelopeFile
+	add := func(m ThreadMessage, must bool) error {
+		if len(m.Files) == 0 {
+			return nil
+		}
+		rel := filepath.Join(filesDirName, "in", runDirName(id), strconv.FormatInt(m.Seq, 10))
+		_, err := r.cfg.Files.Take(id, m.Seq, m.Files, dir, rel)
+		if err != nil {
+			if must {
+				return err
+			}
+			return nil
+		}
+		for _, f := range m.Files {
+			e := EnvelopeFile{Path: filepath.Join(rel, f.Name), Size: f.Size, SHA256: f.SHA256}
+			if !slices.Contains(out, e) {
+				out = append(out, e)
+			}
+		}
+		return nil
+	}
+	for _, m := range t.NewMessages {
+		if err := add(m, true); err != nil {
+			return nil, err
+		}
+	}
+	for _, m := range t.History {
+		_ = add(m, false)
+	}
+	if len(out) > 0 {
+		excludeFilesDir(ctx, checkout)
+	}
+	return out, nil
+}
+
+// excludeFilesDir keeps .peer/ out of git in the checkout's worktrees, so a
+// run's commit does not take the files along. Best effort. The path comes
+// from the configured checkout, never from the run's directory, and the
+// write goes through os.Root: a run can write to the shared git directory.
+func excludeFilesDir(ctx context.Context, checkout string) {
+	if checkout == "" {
+		return
+	}
+	common, err := git(ctx, checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return
+	}
+	root, err := os.OpenRoot(common)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	const exclude = "info/exclude"
+	line := "/" + filesDirName + "/"
+	raw, err := root.ReadFile(exclude)
+	if err != nil && !errors.Is(err, os.ErrNotExist) || slices.Contains(strings.Split(string(raw), "\n"), line) {
+		return
+	}
+	if len(raw) > 0 && !strings.HasSuffix(string(raw), "\n") {
+		line = "\n" + line
+	}
+	_ = root.MkdirAll("info", 0o755)
+	f, err := root.OpenFile(exclude, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Close()
 }

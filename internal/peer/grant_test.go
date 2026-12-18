@@ -411,7 +411,7 @@ func TestRequireApprovalHubAndOldListener(t *testing.T) {
 		pushed = append(pushed, r.ID)
 		cancel()
 		return nil
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(pushed) != 1 || pushed[0] != "normal-old" {

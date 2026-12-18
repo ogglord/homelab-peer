@@ -138,6 +138,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 							&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "with --wait, how long to wait"},
 							&cli.BoolFlag{Name: "return-on-park", Usage: "with --wait, exit 2 as soon as the request parks for approval"},
 							&cli.BoolFlag{Name: "require-approval", Usage: "park on every call outside the allow list for phone approval, even from a trusted sender"},
+							&cli.StringSliceFlag{Name: "file", Usage: "file to send with the request, pushed host to host (repeatable; at most 16 files, 32 MiB each, 64 MiB in all)"},
 						},
 						Action: e.sendRequest,
 					},
@@ -405,6 +406,12 @@ func (e env) sendRequest(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	// The copies wait in the spool until this host's listener has pushed
+	// them; a send the hub did not take removes them.
+	files, unspool, err := peerclient.SpoolFiles(id, c.StringSlice("file"))
+	if err != nil {
+		return err
+	}
 	res, err := cl.Send(c.Context, peerclient.Send{
 		ID:              id,
 		Kind:            peerclient.KindRequest,
@@ -412,9 +419,17 @@ func (e env) sendRequest(c *cli.Context) error {
 		Text:            text,
 		Repo:            c.String("repo"),
 		RequireApproval: c.Bool("require-approval"),
+		Files:           files,
 	})
 	if err != nil {
+		var p *peerclient.Problem
+		if errors.As(err, &p) {
+			unspool()
+		}
 		return fmt.Errorf("sending request %s: %w", id, err)
+	}
+	if !res.Accepted() {
+		unspool()
 	}
 	if !res.Accepted() || !c.Bool("wait") {
 		return e.sendOutput(c, res)
@@ -864,6 +879,9 @@ func (e env) show(c *cli.Context) error {
 				extra += ")"
 			}
 			fmt.Fprintf(e.out, "  #%d %s %s [%s]%s\n%s\n", tm.Seq, tm.CreatedAt.Local().Format(time.DateTime), who, receipt, extra, tm.Text)
+			for _, f := range tm.Files {
+				fmt.Fprintf(e.out, "    file %q %d bytes sha256 %s… [%s]\n", f.Name, f.Size, f.SHA256[:min(12, len(f.SHA256))], f.State)
+			}
 		}
 	} else {
 		fmt.Fprintf(e.out, "\nPrompt:\n%s\n", r.Text)
@@ -1191,6 +1209,12 @@ func (e env) listen(c *cli.Context) error {
 			return err
 		}
 	}
+	if l.Files, err = filesConfig(c, log, l.Runs != nil); err != nil {
+		return err
+	}
+	if l.Runs != nil {
+		l.Runs.Files = l.Files
+	}
 	log.Info("listening", "hub", cl.Base(), "instance", l.Instance, "runs", l.Runs != nil)
 	err = l.Run(ctx)
 	if errors.Is(err, peerclient.ErrUpgraded) {
@@ -1232,13 +1256,9 @@ func runsConfig(c *cli.Context, log *slog.Logger) (*peerclient.Runs, error) {
 			return nil, err
 		}
 	}
-	state := c.String("state-dir")
-	if state == "" {
-		dir, err := stateHome()
-		if err != nil {
-			return nil, err
-		}
-		state = filepath.Join(dir, "homelab-peer")
+	state, err := stateDir(c)
+	if err != nil {
+		return nil, err
 	}
 	outbox, err := peerclient.OpenOutbox(filepath.Join(state, "outbox"))
 	if err != nil {
@@ -1265,6 +1285,44 @@ func runsConfig(c *cli.Context, log *slog.Logger) (*peerclient.Runs, error) {
 		RunsDir:   filepath.Join(state, peerclient.RunsDirName),
 		Outbox:    outbox,
 	}, nil
+}
+
+// stateDir is the listener's state directory: --state-dir, else
+// homelab-peer under the user's state home.
+func stateDir(c *cli.Context) (string, error) {
+	if s := c.String("state-dir"); s != "" {
+		return s, nil
+	}
+	dir, err := stateHome()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "homelab-peer"), nil
+}
+
+// filesConfig is the listener's data plane: it pushes what `peer send
+// --file` spooled on this host, and receives files when this listener runs
+// requests itself. The Home Assistant add-on (--data-addr-socket) does not
+// receive yet (docs/p2p-data-plane.md, phase 3). Nil when there is no spool
+// and nothing to receive.
+func filesConfig(c *cli.Context, log *slog.Logger, runs bool) (*peerclient.DataPlane, error) {
+	d := &peerclient.DataPlane{Log: log}
+	if spool, err := peerclient.SpoolDir(); err != nil {
+		log.Warn("not pushing files", "error", err)
+	} else {
+		d.Spool = spool
+	}
+	if runs && c.String("data-addr-socket") == "" {
+		state, err := stateDir(c)
+		if err != nil {
+			return nil, err
+		}
+		d.Quarantine = filepath.Join(state, "files", "in")
+	}
+	if d.Spool == "" && d.Quarantine == "" {
+		return nil, nil
+	}
+	return d, nil
 }
 
 func validCheckoutName(name string) bool {

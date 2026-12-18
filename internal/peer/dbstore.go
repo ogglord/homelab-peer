@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 	"github.com/ogglord/homelab-peer/internal/store"
 )
 
@@ -134,7 +135,7 @@ func (d dbStore) RequestMessagesAfter(ctx context.Context, requestID string, aft
 
 // ── threads & messages ──────────────────────────────────────────────────
 
-func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Request, error) {
+func (d dbStore) CreateRequest(ctx context.Context, r Request, files []peerdata.File) (*Outcome, *Request, error) {
 	var prev *Outcome
 	var existing *Request
 	err := d.s.Tx(ctx, func(q *store.Queries) error {
@@ -170,6 +171,14 @@ func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Reque
 		}); err != nil {
 			return err
 		}
+		for _, f := range files {
+			if err := q.InsertPeerFile(ctx, store.InsertPeerFileParams{
+				ThreadID: r.ID, Seq: 1, Name: f.Name, Size: f.Size, Sha256: f.SHA256,
+				FromHost: r.Sender, ToHost: r.Target, CreatedAt: now,
+			}); err != nil {
+				return err
+			}
+		}
 		return q.InsertPeerMessageOutcome(ctx, store.InsertPeerMessageOutcomeParams{
 			Sender: r.Sender, ID: r.ID, Kind: string(KindRequest), Target: r.Target, RequestID: &r.ID,
 			Outcome: string(OutcomeStored), CreatedAt: now,
@@ -202,7 +211,10 @@ func (d dbStore) ThreadMessagesUpTo(ctx context.Context, threadID string, maxSeq
 
 func listThreadMessagesTx(ctx context.Context, q *store.Queries, threadID string) ([]ThreadMessage, error) {
 	rows, err := q.ListThreadMessages(ctx, threadID)
-	return threadMessagesFrom(rows), err
+	if err != nil {
+		return nil, err
+	}
+	return attachFilesTx(ctx, q, threadID, threadMessagesFrom(rows))
 }
 
 func listThreadMessagesUpToTx(ctx context.Context, q *store.Queries, threadID string, maxSeq int64) ([]ThreadMessage, error) {
@@ -212,12 +224,18 @@ func listThreadMessagesUpToTx(ctx context.Context, q *store.Queries, threadID st
 	rows, err := q.ListThreadMessagesUpTo(ctx, store.ListThreadMessagesUpToParams{
 		ThreadID: threadID, MaxSeq: maxSeq,
 	})
-	return threadMessagesFrom(rows), err
+	if err != nil {
+		return nil, err
+	}
+	return attachFilesTx(ctx, q, threadID, threadMessagesFrom(rows))
 }
 
 func listUndeliveredStarterTx(ctx context.Context, q *store.Queries, threadID string) ([]ThreadMessage, error) {
 	rows, err := q.ListUndeliveredStarterMessages(ctx, threadID)
-	return threadMessagesFrom(rows), err
+	if err != nil {
+		return nil, err
+	}
+	return attachFilesTx(ctx, q, threadID, threadMessagesFrom(rows))
 }
 
 func (d dbStore) MarkStarterRead(ctx context.Context, threadID string, now time.Time) (int64, error) {

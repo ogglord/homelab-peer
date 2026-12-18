@@ -76,6 +76,10 @@ func problem(err error) error {
 		return httpx.Conflict("already_terminal", "the thread has already closed")
 	case errors.Is(err, ErrThreadFull):
 		return httpx.Conflict("thread_full", "thread reached 100 messages; start a new thread")
+	case errors.Is(err, ErrFilesUnsupported):
+		return httpx.Conflict("files_unsupported", "the target's listener does not receive files; update peer there, or check that its listener runs requests")
+	case errors.Is(err, ErrNoFilePusher):
+		return httpx.Conflict("no_file_pusher", "this host's listener is not connected, and it is what pushes the files; start it (peer service install)")
 	case errors.Is(err, ErrInvalidCode):
 		return httpx.Forbidden("invalid_code", "the enrolment code is wrong, used or expired")
 	case errors.Is(err, ErrInvalidKey):
@@ -161,6 +165,7 @@ func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 		"POST /peer/threads/{id}/messages": svc.httpReply,
 		"POST /peer/threads/{id}/close":    svc.httpClose,
 		"POST /peer/threads/{id}/read":     svc.httpThreadRead,
+		"POST /peer/files/report":          svc.httpFileReport,
 	}
 	mux := http.NewServeMux()
 	for pattern, op := range ops {
@@ -211,14 +216,10 @@ func (s *Service) httpHello(r *http.Request, c Caller) (any, error) {
 	if err := decode(r, &b); err != nil {
 		return nil, err
 	}
-	dataAddr := b.DataAddr
-	if dataAddr == "" {
-		dataAddr = remoteIP(r.RemoteAddr)
-	}
 	res, err := s.Hello(r.Context(), c, HelloIn{
 		Instance: b.Instance, StartedAt: b.StartedAt, Runs: b.Runs, GateUnverified: b.GateUnverified,
 		SupportsRequireApproval: b.SupportsRequireApproval, Version: b.Version, Description: b.Description,
-		DataAddr: dataAddr, Data: b.Data,
+		DataAddr: b.DataAddr, ConnAddr: remoteIP(r.RemoteAddr), Data: b.Data,
 	})
 	if err != nil {
 		return nil, err
@@ -234,7 +235,7 @@ func (s *Service) httpSend(r *http.Request, c Caller) (any, error) {
 	res, err := s.Send(r.Context(), c, Send{
 		ID: b.ID, Kind: b.Kind, Sender: b.Sender, Target: b.Target, Phase: b.Phase, Body: b.Body,
 		RequestID: b.RequestID, Text: b.Text, Repo: b.Repo, RequireApproval: b.RequireApproval,
-		RunToken: r.Header.Get("X-Peer-Run-Token"),
+		Files: b.Files, RunToken: r.Header.Get("X-Peer-Run-Token"),
 	})
 	if err != nil {
 		return nil, err
@@ -245,6 +246,17 @@ func (s *Service) httpSend(r *http.Request, c Caller) (any, error) {
 		out.Seq = &seq
 	}
 	return out, nil
+}
+
+func (s *Service) httpFileReport(r *http.Request, c Caller) (any, error) {
+	var b fileReportBody
+	if err := decode(r, &b); err != nil {
+		return nil, err
+	}
+	if err := s.ReportFile(r.Context(), c, FileReport{ThreadID: b.ThreadID, Seq: b.Seq, SHA256: b.SHA256, State: b.State}); err != nil {
+		return nil, err
+	}
+	return nil, errNoContent
 }
 
 func (s *Service) httpAck(r *http.Request, c Caller) (any, error) {
@@ -473,7 +485,8 @@ func (s *Service) httpStream(w http.ResponseWriter, r *http.Request) {
 		return sub.Run(ctx,
 			func(m Message) error { return emit("message", messageOut(m)) },
 			func(rq Request) error { return emit("request", frameOut(rq)) },
-			func(id string) error { return emit("cancel", map[string]string{"request_id": id}) })
+			func(id string) error { return emit("cancel", map[string]string{"request_id": id}) },
+			func(f FileFrame) error { return emit("file", f) })
 	}}.Serve(w)
 }
 

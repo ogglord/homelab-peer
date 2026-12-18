@@ -72,7 +72,11 @@ type Listener struct {
 	DataAddrSocket string
 	// Data is the data-plane capability this listener advertises in hello.
 	Data DataCaps
-	Log  *slog.Logger
+	// Files, when set, pushes the files this host sends and, with its
+	// Quarantine set, opens the data port and receives files; the hello
+	// then advertises it.
+	Files *DataPlane
+	Log   *slog.Logger
 
 	MinBackoff, MaxBackoff, IdleTimeout time.Duration
 }
@@ -112,6 +116,15 @@ func (l *Listener) Run(ctx context.Context) error {
 		// A run in progress is stopped (and its result posted) before Run
 		// returns.
 		defer func() { cancel(); <-done }()
+	}
+	if l.Files != nil {
+		if l.Files.Client == nil {
+			l.Files.Client = l.Client
+		}
+		if l.Files.Log == nil {
+			l.Files.Log = log
+		}
+		l.Files.start(ctx)
 	}
 	if l.UpgradeWatch != "" {
 		go l.watchUpgrade(ctx, s.runs, log, stop)
@@ -206,6 +219,11 @@ func (s *session) run(ctx context.Context, opened func()) error {
 	if l.DataAddrSocket != "" {
 		hello.DataAddr = DataAddrFromSocket(ctx, l.DataAddrSocket)
 	}
+	if l.Files != nil {
+		if caps := l.Files.caps(ctx); caps.Receive {
+			hello.Data = caps
+		}
+	}
 	if s.runs != nil {
 		// Reports first: the hub judges the lease on this hello, and a
 		// report it takes now needs no lease.
@@ -220,6 +238,11 @@ func (s *session) run(ctx context.Context, opened func()) error {
 	}
 	if l.OnHello != nil {
 		l.OnHello(id)
+	}
+	var onFile func(FileFrame)
+	if l.Files != nil {
+		l.Files.setHost(id.Host)
+		onFile = l.Files.frame
 	}
 	var onRequest func(RequestFrame) error
 	var onCancel func(string) error
@@ -268,7 +291,7 @@ func (s *session) run(ctx context.Context, opened func()) error {
 		}
 		s.acked = m.Seq
 		return nil
-	}, onRequest, onCancel)
+	}, onRequest, onCancel, onFile)
 	if cause := context.Cause(streamCtx); errors.Is(cause, errGateFlipped) {
 		return cause
 	}

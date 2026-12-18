@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"slices"
+
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 )
 
 // CapName is the tailnet ACL grant capability the hub reads.
-const CapName = "ogglord.com/cap/peer"
+const CapName = peerdata.CapName
 
 // CapEntry is one value of the peer capability, from one ACL grant. A
 // grant's "secrets" member (secret handover, removed) is ignored.
@@ -39,26 +41,23 @@ type Identity interface {
 // name the same host; no entries, or entries naming different or no hosts,
 // is ErrNoCapability. Unknown kinds are dropped.
 func CallerFromCaps(node string, entries []CapEntry) (Caller, error) {
-	if len(entries) == 0 {
-		return Caller{}, ErrNoCapability
-	}
-	c := Caller{Node: node}
-	for _, e := range entries {
-		switch {
-		case e.Host == "" || len(e.Host) > maxHost:
-			return Caller{}, fmt.Errorf("%w: an entry names no valid host", ErrNoCapability)
-		case c.Host != "" && c.Host != e.Host:
-			return Caller{}, fmt.Errorf("%w: entries name different hosts", ErrNoCapability)
-		}
-		c.Host = e.Host
+	shared := make([]peerdata.CapEntry, len(entries))
+	for i, e := range entries {
+		shared[i].Host = e.Host
 		for _, k := range e.Kinds {
-			if validKind(k) {
-				c.Kinds = append(c.Kinds, k)
-			}
+			shared[i].Kinds = append(shared[i].Kinds, string(k))
 		}
 	}
-	slices.Sort(c.Kinds)
-	c.Kinds = slices.Compact(c.Kinds)
+	host, kinds, err := peerdata.Combine(shared)
+	if err != nil {
+		return Caller{}, fmt.Errorf("%w: %w", ErrNoCapability, err)
+	}
+	c := Caller{Node: node, Host: host}
+	for _, k := range kinds {
+		if validKind(Kind(k)) {
+			c.Kinds = append(c.Kinds, Kind(k))
+		}
+	}
 	return c, nil
 }
 
