@@ -451,3 +451,65 @@ func TestJanitor(t *testing.T) {
 		}
 	}
 }
+
+// Behind a userspace tailscaled (the Home Assistant add-on) the caller is
+// 127.0.0.1 to the listener; WhoIs names it by its port, so only the
+// announced address is checked against the node.
+func TestLoopbackReceives(t *testing.T) {
+	t.Parallel()
+	body := []byte("for the box\n")
+	tn := &fakeTailnet{}
+	b, _ := json.Marshal(map[string]any{
+		"Node":   map[string]any{"ComputedName": "devbox", "Addresses": []string{"100.103.115.104/32"}},
+		"CapMap": map[string]any{peerdata.CapName: []peerdata.CapEntry{{Host: "devbox", Kinds: []string{peerdata.KindDeliver}}}},
+	})
+	tn.set(string(b))
+	sock := tn.socket(t)
+	f := FileFrame{ThreadID: "t7", Seq: 1, Name: "x.yaml", Size: int64(len(body)), SHA256: sum(body),
+		From: "devbox", FromAddr: "100.103.115.104", To: "homeassistant", ExpiresAt: time.Now().Add(time.Hour)}
+	for _, loopback := range []bool{false, true} {
+		hub := &fakeHub{}
+		d := &DataPlane{Client: hub.client(t), Quarantine: t.TempDir(), WhoIsSocket: sock, Loopback: loopback, Limits: &HALimits}
+		d.start(t.Context())
+		d.setHost("homeassistant")
+		d.frame(f)
+		mux := http.NewServeMux()
+		mux.HandleFunc("PUT /v1/files/{thread}/{seq}/{sha}", d.receive)
+		srv := httptest.NewServer(mux)
+		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/files/t7/1/"+f.SHA256, bytes.NewReader(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		srv.Close()
+		if want := map[bool]int{false: http.StatusNotFound, true: http.StatusOK}[loopback]; resp.StatusCode != want {
+			t.Fatalf("loopback=%v: %d, want %d", loopback, resp.StatusCode, want)
+		}
+	}
+	// A local process: tailscaled knows no peer for its port.
+	tn.set("")
+	hub := &fakeHub{}
+	d := &DataPlane{Client: hub.client(t), Quarantine: t.TempDir(), WhoIsSocket: sock, Loopback: true, Limits: &HALimits}
+	d.start(t.Context())
+	d.setHost("homeassistant")
+	f.ThreadID = "t8"
+	d.frame(f)
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /v1/files/{thread}/{seq}/{sha}", d.receive)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/files/t8/1/"+f.SHA256, bytes.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("local process: %d, want 403", resp.StatusCode)
+	}
+	d = &DataPlane{Loopback: true, Results: t.TempDir()}
+	if caps := d.caps(t.Context(), ""); caps.Receive {
+		t.Fatal("receiving on loopback without a data address to report")
+	}
+}

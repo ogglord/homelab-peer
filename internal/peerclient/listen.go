@@ -220,7 +220,7 @@ func (s *session) run(ctx context.Context, opened func()) error {
 		hello.DataAddr = DataAddrFromSocket(ctx, l.DataAddrSocket)
 	}
 	if l.Files != nil {
-		if caps := l.Files.caps(ctx); caps.Receive {
+		if caps := l.Files.caps(ctx, hello.DataAddr); caps.Receive {
 			hello.Data = caps
 		}
 	}

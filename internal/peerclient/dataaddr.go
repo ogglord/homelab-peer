@@ -129,7 +129,9 @@ func whoIs(ctx context.Context, socket, addr string) (whoIsAnswer, error) {
 func whoIsSocket(ctx context.Context, socket, addr string) (whoIsAnswer, error) {
 	hc := unixClient(socket)
 	defer hc.CloseIdleConnections()
-	u := "http://local-tailscaled.sock/localapi/v0/whois?addr=" + url.QueryEscape(addr)
+	// proto=tcp: a userspace tailscaled also maps the UDP it forwards, and a
+	// local process could connect over TCP from such a port.
+	u := "http://local-tailscaled.sock/localapi/v0/whois?proto=tcp&addr=" + url.QueryEscape(addr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return whoIsAnswer{}, err

@@ -1391,8 +1391,8 @@ func stateDir(c *cli.Context) (string, error) {
 // --file` and finished runs spooled on this host, receives the result files
 // of the threads this host starts, and receives a starter's files when this
 // listener runs requests itself. The Home Assistant add-on
-// (--data-addr-socket) does not receive yet (docs/p2p-data-plane.md, phase
-// 3). Nil when there is no spool and nothing to receive.
+// (--data-addr-socket) receives on 127.0.0.1 behind its own tailscaled, with
+// lower limits (docs/p2p-data-plane.md, section 3).
 func filesConfig(c *cli.Context, log *slog.Logger, runs bool) (*peerclient.DataPlane, error) {
 	d := &peerclient.DataPlane{Log: log}
 	if spool, err := peerclient.SpoolDir(); err != nil {
@@ -1400,22 +1400,20 @@ func filesConfig(c *cli.Context, log *slog.Logger, runs bool) (*peerclient.DataP
 	} else {
 		d.Spool = spool
 	}
-	if c.String("data-addr-socket") == "" {
-		results, err := peerclient.ResultsDir()
+	if sock := c.String("data-addr-socket"); sock != "" {
+		d.Loopback, d.WhoIsSocket, d.Limits = true, sock, &peerclient.HALimits
+	}
+	results, err := peerclient.ResultsDir()
+	if err != nil {
+		return nil, err
+	}
+	d.Results = results
+	if runs {
+		state, err := stateDir(c)
 		if err != nil {
 			return nil, err
 		}
-		d.Results = results
-		if runs {
-			state, err := stateDir(c)
-			if err != nil {
-				return nil, err
-			}
-			d.Quarantine = filepath.Join(state, "files", "in")
-		}
-	}
-	if d.Spool == "" && d.Quarantine == "" && d.Results == "" {
-		return nil, nil
+		d.Quarantine = filepath.Join(state, "files", "in")
 	}
 	return d, nil
 }

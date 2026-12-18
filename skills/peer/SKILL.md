@@ -62,7 +62,7 @@ Requests sent to this host are run by its listener, not this session.
   listener, which checks its SHA-256; the turn waits in `receiving` until all
   arrive, and fails `file_failed` if one cannot. The target's run finds them
   under `.peer/in/<id>/1/`. Only hosts whose listener says `files` in `peer
-  hosts` receive files (not the Home Assistant box yet), and this host's
+  hosts` receive files, and this host's
   listener must be running. Replies carry no files.
 - A target's run can send files back (its prompt says where). `peer wait`
   prints their paths when they arrive; `--out DIR` copies them there.

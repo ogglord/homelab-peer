@@ -3,7 +3,7 @@ title: The hub stays the control plane; hosts push data to each other over the t
 date: 2026-12-17
 module: internal/peer, internal/peerclient, cmd/peer
 tags: [peer, tailscale, files, data-plane, design]
-status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; threads designed 2026-12-18 in docs/threads.md; phase 0 built 2026-12-18, phases 1 and 2 built 2026-12-18 ("Phase 1 as built", "Phase 2 as built"); open points at the end
+status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; threads designed 2026-12-18 in docs/threads.md; phase 0 built 2026-12-18, phases 1 to 3 built 2026-12-18 ("Phase 1 as built" to "Phase 3 as built"); every phase of this plan is built; open points at the end
 ---
 
 # The hub stays the control plane; hosts push data to each other
@@ -659,6 +659,25 @@ Built 2026-12-18, on top of phase 1. Where it differs from the plan:
   thread's end does not drop it (a child thread closes with its result).
 - **Not built**: `peer reply --file` (a starter's later messages carry
   text only).
+
+## Phase 3 as built
+
+Built 2026-12-18, as section 3 decided (way d). The add-on's listener
+(`--data-addr-socket`) opens the data port on `127.0.0.1:7791`, and only
+once its hello has the add-on node's tailnet address to report; without the
+add-on's own Tailscale node it receives nothing. WhoIs goes to that node's
+`tailscaled` with the full `127.0.0.1:<port>` the listener sees, so the
+check that the caller's own address belongs to the node is skipped there;
+the announced sender address still must. It takes the lower limits of
+section 5: 128 MiB of quarantine under `/data/peer/files/in`, one push in
+and one out at a time. Result files land under
+`/data/home/.local/share/peer/results` (the add-on's `HOME`). Nothing in
+the add-on's network changes; the grants to `tag:hemma-agent-ssh` open
+`tcp:7791` only, and should stay TCP-only: WhoIs asks for TCP
+(`proto=tcp`), and a push from the node itself is refused. Received
+results count against the 128 MiB too. The spool is on disk
+(`PEER_SPOOL_DIR=/data/peer/spool`) with the same 256 MiB limit as the
+other hosts. WhoIs is not cached (the plan said 30 s).
 
 ## Related
 

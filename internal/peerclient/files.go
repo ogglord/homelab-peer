@@ -45,9 +45,10 @@ import (
 	"github.com/ogglord/homelab-peer/internal/peerdata"
 )
 
-// Limits of one host (docs/p2p-data-plane.md, section 5).
-// shortcut: fixed values, not the listener's config; make them flags when a
-// host needs lower ones.
+// Limits of one host (docs/p2p-data-plane.md, section 5); the Home
+// Assistant add-on takes lower ones (Limits).
+// shortcut: fixed values, not the listener's config; make them flags when
+// another host needs its own.
 const (
 	maxSpool = 256 << 20 // all held files waiting to be pushed
 	// shortcut: one quarantine limit for all senders, so one sender can
@@ -327,17 +328,43 @@ type DataPlane struct {
 	Results string
 	// WhoIsSocket is the tailscaled socket to ask; "" finds the default.
 	WhoIsSocket string
-	Log         *slog.Logger
+	// Loopback receives on 127.0.0.1 behind a userspace tailscaled that
+	// passes tailnet connections there (the Home Assistant add-on's own
+	// node, docs/p2p-data-plane.md section 3): its WhoIs names a caller by
+	// the full 127.0.0.1:<port> it sees, and the data address is the one the
+	// hello reports for that node.
+	Loopback bool
+	// Limits, when set, replaces the default limits.
+	Limits *Limits
+	Log    *slog.Logger
 
 	mu        sync.Mutex
 	ctx       context.Context
 	host      string
 	srv       *http.Server
+	self      string                // on loopback, the node's own tailnet address
 	expected  map[fileKey]FileFrame // what the hub announced to this host
 	inflight  map[fileKey]int64     // pushes being received, with their size
 	perHost   map[string]int
 	pushes    map[fileKey]context.CancelFunc
 	pushSlots chan struct{}
+}
+
+// Limits are what a host's data plane takes at once.
+type Limits struct {
+	Quarantine        int64 // bytes of received files not yet used
+	PushesIn, PerHost int   // pushes received at once, and from one sender
+	PushesOut         int   // pushes sent at once
+}
+
+// HALimits are the Home Assistant add-on's (docs/p2p-data-plane.md, section 5).
+var HALimits = Limits{Quarantine: 128 << 20, PushesIn: 1, PerHost: 1, PushesOut: 1}
+
+func (d *DataPlane) limits() Limits {
+	if d.Limits != nil {
+		return *d.Limits
+	}
+	return Limits{Quarantine: maxQuarantine, PushesIn: maxPushesIn, PerHost: maxPushesInPerHost, PushesOut: maxPushesOut}
 }
 
 // start runs the janitor until ctx ends; frames before start are ignored.
@@ -346,7 +373,7 @@ func (d *DataPlane) start(ctx context.Context) {
 	d.ctx = ctx
 	d.expected, d.inflight, d.perHost = map[fileKey]FileFrame{}, map[fileKey]int64{}, map[string]int{}
 	d.pushes = map[fileKey]context.CancelFunc{}
-	d.pushSlots = make(chan struct{}, maxPushesOut)
+	d.pushSlots = make(chan struct{}, d.limits().PushesOut)
 	if d.Log == nil {
 		d.Log = slog.New(slog.DiscardHandler)
 	}
@@ -371,9 +398,10 @@ func (d *DataPlane) start(ctx context.Context) {
 }
 
 // caps opens the data port, once, on this host's tailnet address as the hub
-// sees it, and returns what the hello says: receive and files when the port
-// is open, nothing otherwise.
-func (d *DataPlane) caps(ctx context.Context) DataCaps {
+// sees it (on loopback, once the hello has a data address to report), and
+// returns what the hello says: receive and its features when the port is
+// open, nothing otherwise.
+func (d *DataPlane) caps(ctx context.Context, helloAddr string) DataCaps {
 	var features []string
 	if d.Quarantine != "" {
 		features = append(features, "files")
@@ -381,9 +409,12 @@ func (d *DataPlane) caps(ctx context.Context) DataCaps {
 	if d.Results != "" {
 		features = append(features, "results")
 	}
-	if len(features) == 0 {
+	if len(features) == 0 || d.Loopback && !IsTailnetIP(helloAddr) {
 		return DataCaps{}
 	}
+	d.mu.Lock()
+	d.self = helloAddr
+	d.mu.Unlock()
 	d.mu.Lock()
 	open := d.srv != nil
 	d.mu.Unlock()
@@ -397,14 +428,16 @@ func (d *DataPlane) caps(ctx context.Context) DataCaps {
 }
 
 func (d *DataPlane) listen(ctx context.Context) error {
-	id, err := d.Client.Identity(ctx)
-	if err != nil {
-		return err
-	}
-	ip, err := netip.ParseAddr(id.DataAddr)
 	// Never 0.0.0.0 or a LAN address: only the tailnet reaches the port.
-	if err != nil || !ip.Is4() || !IsTailnetIP(id.DataAddr) {
-		return fmt.Errorf("the hub sees this host at %q, not a tailnet IPv4 address", id.DataAddr)
+	ip := netip.MustParseAddr("127.0.0.1")
+	if !d.Loopback {
+		id, err := d.Client.Identity(ctx)
+		if err != nil {
+			return err
+		}
+		if ip, err = netip.ParseAddr(id.DataAddr); err != nil || !ip.Is4() || !IsTailnetIP(id.DataAddr) {
+			return fmt.Errorf("the hub sees this host at %q, not a tailnet IPv4 address", id.DataAddr)
+		}
 	}
 	for _, dir := range []string{d.Quarantine, d.Results} {
 		if dir == "" {
@@ -575,13 +608,24 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	// On loopback the caller's own address is 127.0.0.1; the WhoIs above
+	// named it by its port.
+	ownsIP := d.Loopback || who.owns(ip)
+	d.mu.Lock()
+	self := d.self
+	d.mu.Unlock()
+	if d.Loopback && who.owns(self) {
+		// The node itself (a local process through its proxy) is no sender.
+		d.refuse(w, http.StatusForbidden, "the node itself", r, nil)
+		return
+	}
 
 	d.mu.Lock()
 	f, ok := d.expected[k]
 	d.mu.Unlock()
 	// One answer for anything not announced to this caller, so it learns
 	// nothing about what is expected.
-	if !ok || f.From != host || !who.owns(f.FromAddr) || !who.owns(ip) || time.Now().After(f.ExpiresAt) {
+	if !ok || f.From != host || !who.owns(f.FromAddr) || !ownsIP || time.Now().After(f.ExpiresAt) {
 		d.refuse(w, http.StatusNotFound, "not announced for this caller", r, nil)
 		return
 	}
@@ -598,17 +642,21 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK // already here: the pusher missed the answer
 	case hasKey(d.inflight, k):
 		status = http.StatusConflict
-	case len(d.inflight) >= maxPushesIn || d.perHost[host] >= maxPushesInPerHost:
+	case len(d.inflight) >= d.limits().PushesIn || d.perHost[host] >= d.limits().PerHost:
 		status = http.StatusServiceUnavailable
 	default:
 		// shortcut: result files do not count; they stay until the janitor
 		// takes them after quarantineMaxAge. Count them too if a host's
 		// results ever fill its disk.
 		used, _ := dirSize(d.Quarantine)
+		if d.Loopback { // the box's /data holds its results too
+			n, _ := dirSize(d.Results)
+			used += n
+		}
 		for _, n := range d.inflight {
 			used += n
 		}
-		if used+f.Size > maxQuarantine {
+		if used+f.Size > d.limits().Quarantine {
 			status = http.StatusInsufficientStorage
 		}
 	}
