@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
 // reachState puts request id on target into want using only real Service
@@ -270,7 +272,7 @@ func TestLifecycleTransitionTable(t *testing.T) {
 			},
 			deny: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqRunning)
-				if _, err := h.svc.ApplyDecision(ctx, Decision{RequestID: e.id, Round: 1, Fingerprint: stepHash, Approve: true, ExpiresAt: clk.now().Add(time.Minute)}); err != RefusedNotParked {
+				if _, err := h.svc.ApplyDecision(ctx, defaultPhone.stepDecision(t, e.id, 1, stepHash, hemma.DecisionApprove, clk.now().Add(time.Minute))); err != RefusedNotParked {
 					t.Fatalf("approve from running: %v", err)
 				}
 			},
@@ -284,7 +286,7 @@ func TestLifecycleTransitionTable(t *testing.T) {
 			},
 			deny: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)
-				if _, err := h.svc.ApplyDecision(ctx, Decision{RequestID: e.id, Round: 1, Fingerprint: stepHash, Approve: false, ExpiresAt: clk.now().Add(time.Minute)}); err != RefusedNotParked {
+				if _, err := h.svc.ApplyDecision(ctx, defaultPhone.stepDecision(t, e.id, 1, stepHash, hemma.DecisionDeny, clk.now().Add(time.Minute))); err != RefusedNotParked {
 					t.Fatalf("deny from waiting: %v", err)
 				}
 			},

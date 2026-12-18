@@ -139,6 +139,11 @@ type Request struct {
 	// request, 0 for none (grant.go).
 	ParkGrantable bool
 	GrantedRound  int64
+	// Last applied decision on this request (single replay guard).
+	DecidedRound       int64
+	DecidedFingerprint string
+	DecidedScope       string
+	DecidedDecision    string
 	// Limits: what the runs spent and used, against the allowance.
 	SpentUSD         float64
 	UsedSeconds      int64

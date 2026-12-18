@@ -1,12 +1,11 @@
 package peer
 
 // Approval rounds. A park starts a round: the request is parked with a kind
-// (step or limit) and a fingerprint, and the
-// Prompter delivers the approval prompt to the operator. The operator's
-// decision is signed by the enrolled approver phone; whoever verifies that
-// signature calls ApplyDecision, which applies it only to the round and
-// fingerprint it names, while the request is still parked there. Rounds are
-// unbounded.
+// (step or limit) and a fingerprint, and the Prompter delivers the approval
+// prompt to the operator. The operator's decision is signed by the enrolled
+// approver phone and handed to ApplyDecision, which verifies the signature
+// against the enrolled key and applies it to the round and fingerprint it
+// names in one transaction. Rounds are unbounded.
 //
 // What a prompt carries is up to the Prompter; the hub hands it the request
 // row.
@@ -19,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
 // ParkKind is what a park waits for.
@@ -74,89 +75,45 @@ type Prompter interface {
 // SetPrompter makes parks send approval prompts.
 func (s *Service) SetPrompter(p Prompter) { s.prompter = p }
 
-// Decision is a verified operator decision on one approval round.
-type Decision struct {
-	RequestID   string
-	Round       int64
-	Fingerprint string
-	Approve     bool
-	// Scope is what an approval covers: "" or ScopeStep for the parked
-	// call once, ScopeRequest for the whole request (grant.go), which must
-	// name the request's Content hash.
-	Scope   Scope
-	Content string
-	// ExpiresAt is the decision's signed expiry; at or after it the
-	// decision is refused.
-	ExpiresAt time.Time
-}
-
 // DecisionRefused is ApplyDecision's refusal: nothing changed. Its value is
 // a fixed note for the approval's state report.
 type DecisionRefused string
 
 const (
-	RefusedUnknown   DecisionRefused = "unknown request"
-	RefusedNotParked DecisionRefused = "the request is not waiting for a decision"
-	RefusedStale     DecisionRefused = "the request is no longer at this round and fingerprint"
-	RefusedExpired   DecisionRefused = "the decision or the park has expired"
-	RefusedScope     DecisionRefused = "this park cannot be approved for the whole request"
-	RefusedContent   DecisionRefused = "the approval names other request content than the hub holds"
+	RefusedNoApprover   DecisionRefused = "no phone is enrolled on the homelab"
+	RefusedNotEnrolled  DecisionRefused = "signed by a phone that is not enrolled"
+	RefusedBadSignature DecisionRefused = "the signature does not verify"
+	RefusedBadDecision  DecisionRefused = "unknown decision"
+	RefusedBadScope     DecisionRefused = "unknown scope, or a whole-request deny"
+	RefusedUnknown      DecisionRefused = "unknown request"
+	RefusedNotParked    DecisionRefused = "the request is not waiting for a decision"
+	RefusedStale        DecisionRefused = "the request is no longer at this round and fingerprint"
+	RefusedExpired      DecisionRefused = "the decision or the park has expired"
+	RefusedScope        DecisionRefused = "this park cannot be approved for the whole request"
 )
 
 func (r DecisionRefused) Error() string { return "peer: decision refused: " + string(r) }
 
-// DecideSpec is a decision compare-and-set.
-type DecideSpec struct {
-	Decision
-	Now time.Time
-	// ApprovedDeadlineAt is an approved request's deadline.
-	ApprovedDeadlineAt time.Time
-}
-
-// ApplyDecision applies a decision whose signature the caller has verified
-// against the enrolled approver key. It holds only while the request is
-// parked at d.Round with d.Fingerprint, before the decision's and the park's
-// deadline; otherwise it returns a DecisionRefused and changes nothing.
+// ApplyDecision verifies a signed decision against the enrolled approver key
+// and applies it to the round and fingerprint it names in one transaction.
+// An exact repeat of the request's last applied decision succeeds without
+// changing state; otherwise it holds only while the request is parked at
+// d.Round with d.Fingerprint, before the decision's and the park's deadline,
+// or returns a DecisionRefused and changes nothing.
 //
 // Approve moves parked to approved: a step park's step hash is the one call
 // the next run may make, and a limit park raises the allowance by
 // AllowanceUSD and AllowanceSeconds. A whole-request approval also grants
 // the request. Deny finishes the request as denied with its result message.
-func (s *Service) ApplyDecision(ctx context.Context, d Decision) (Request, error) {
-	if d.RequestID == "" || len(d.RequestID) > maxID {
-		return Request{}, RefusedUnknown
-	}
-	switch d.Scope {
-	case "":
-		d.Scope = ScopeStep
-	case ScopeStep, ScopeRequest:
-	default:
-		return Request{}, RefusedScope
-	}
-	now := s.now()
-	if !now.Before(d.ExpiresAt) {
-		return Request{}, RefusedExpired
-	}
-	r, err := s.transitionDecide(ctx, DecideSpec{Decision: d, Now: now, ApprovedDeadlineAt: now.Add(QueueTTL)})
+func (s *Service) ApplyDecision(ctx context.Context, d hemma.Decision) (Request, error) {
+	r, replayed, err := s.transitionDecide(ctx, d, s.now())
 	if err != nil {
 		return Request{}, err
 	}
-	s.log.Info("peer request decided", "request_id", r.ID, "approve", d.Approve, "scope", d.Scope, "round", d.Round, "kind", r.ParkKind)
+	if !replayed {
+		s.log.Info("peer request decided", "request_id", r.ID, "approve", d.Decision == hemma.DecisionApprove, "scope", r.DecidedScope, "round", d.Round, "kind", r.ParkKind)
+	}
 	return r, nil
-}
-
-// RequestContent returns request id's content hash (RequestContentHash),
-// which a whole-request approval's signed text names; ok is false for an
-// unknown request.
-func (s *Service) RequestContent(ctx context.Context, id string) (string, bool, error) {
-	if id == "" || len(id) > maxID {
-		return "", false, nil
-	}
-	r, ok, err := s.st.Request(ctx, id)
-	if err != nil || !ok {
-		return "", false, err
-	}
-	return RequestContentHash(r), true, nil
 }
 
 // prompt sends parked request r's prompt and records its delivery.

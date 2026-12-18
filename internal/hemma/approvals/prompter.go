@@ -13,9 +13,9 @@ import (
 )
 
 // Bounds of a prompt's fields (docs/homelab.md). The hub counts JavaScript
-// string length, so text and step are cut in UTF-16 units.
+// string length, so text and step are cut in UTF-16 units; the text bound is
+// hemma.MaxPromptText.
 const (
-	maxText   = 4000
 	maxStep   = 32000
 	maxReason = 300
 )
@@ -59,7 +59,7 @@ func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, erro
 	pr := hemma.Prompt{
 		Request: r.ID, Round: r.ApprovalCycles, Fingerprint: r.Fingerprint, Kind: string(r.ParkKind),
 		Host: r.Target, Sender: r.Sender,
-		Text:      cut16(r.Text, maxText),
+		Text:      cut16(r.Text, hemma.MaxPromptText),
 		Step:      cut16(stepOf(r), maxStep),
 		Reason:    peer.Bounded(r.ParkReason, maxReason),
 		ExpiresAt: r.DeadlineAt.Unix(),

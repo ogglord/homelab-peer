@@ -369,7 +369,7 @@ func TestRunApprovedReRun(t *testing.T) {
 	}
 
 	h.ha.Down()
-	r, err := h.hub.Service().ApplyDecision(context.Background(), approve(parked))
+	r, err := h.hub.Decide(parked, true, "")
 	if err != nil || r.State != peer.ReqApproved {
 		t.Fatalf("approve: %+v %v", r, err)
 	}
@@ -391,14 +391,6 @@ func TestRunApprovedReRun(t *testing.T) {
 	}
 	if !strings.Contains(rec.Prompt, "The operator approved this exact call") || !strings.Contains(rec.Prompt, `echo restart-core`) {
 		t.Errorf("resume prompt %q lacks the approved step", rec.Prompt)
-	}
-}
-
-// approve is the decision approving parked's current round.
-func approve(parked peer.Request) peer.Decision {
-	return peer.Decision{
-		RequestID: parked.ID, Round: parked.ApprovalCycles, Fingerprint: parked.Fingerprint, Approve: true,
-		ExpiresAt: time.Now().Add(time.Minute),
 	}
 }
 
@@ -435,7 +427,7 @@ func TestRunApprovedCompoundStepEndsDone(t *testing.T) {
 	if want := "Bash " + string(mustJSON(map[string]string{"command": compound})); parked.Step != want {
 		t.Fatalf("parked on %q, want %q", parked.Step, want)
 	}
-	if r, err := h.hub.Service().ApplyDecision(context.Background(), approve(parked)); err != nil || r.State != peer.ReqApproved {
+	if r, err := h.hub.Decide(parked, true, ""); err != nil || r.State != peer.ReqApproved {
 		t.Fatalf("approve: %+v %v", r, err)
 	}
 	h.eventually(t, "the re-run to end or park", func() bool {
@@ -461,7 +453,7 @@ func TestRunApprovedInParkWindow(t *testing.T) {
 	h.eventually(t, "the request to park", func() bool { return h.state("req-win") == peer.ReqParked })
 	hellos := h.ha.Hellos()
 	parked := h.hub.Get("req-win")
-	if _, err := h.hub.Service().ApplyDecision(context.Background(), approve(parked)); err != nil {
+	if _, err := h.hub.Decide(parked, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(h.logs.String(), `msg="run parked"`) {

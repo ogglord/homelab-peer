@@ -30,13 +30,14 @@ func (c *clock) set(t time.Time) {
 	c.t = t
 }
 
-// reqHub is a hub on a fake clock starting at t0.
+// reqHub is a hub on a fake clock starting at t0, with defaultPhone enrolled.
 func reqHub(t *testing.T) (*hub, *clock) {
 	t.Helper()
 	h := newHub(t)
 	clk := &clock{t: t0}
 	h.svc.now = clk.now
 	h.svc.started = t0
+	defaultPhone.enrol(t, h, "Test Phone")
 	return h, clk
 }
 

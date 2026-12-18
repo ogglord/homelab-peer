@@ -58,21 +58,12 @@ func (p phone) decide(t *testing.T, seq int64, request string, round int64, fp, 
 		Decision: decision, ExpiresAt: expires, KeyID: p.a.KeyID, Signature: base64.RawURLEncoding.EncodeToString(sig)}
 }
 
-// fakeHub is the peer service side: the enrolled approver, the stored
-// requests' content hashes and ApplyDecision.
+// fakeHub is the peer service side for poller and prompter unit tests.
 type fakeHub struct {
 	mu       sync.Mutex
 	approver *peer.Approver
-	content  map[string]string // request id -> content hash
-	applied  []peer.Decision
+	applied  []hemma.Decision
 	refuse   error // ApplyDecision's answer
-}
-
-func (h *fakeHub) RequestContent(_ context.Context, id string) (string, bool, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	c, ok := h.content[id]
-	return c, ok, nil
 }
 
 func (h *fakeHub) Approver(context.Context) (peer.Approver, bool, error) {
@@ -84,14 +75,14 @@ func (h *fakeHub) Approver(context.Context) (peer.Approver, bool, error) {
 	return *h.approver, true, nil
 }
 
-func (h *fakeHub) ApplyDecision(_ context.Context, d peer.Decision) (peer.Request, error) {
+func (h *fakeHub) ApplyDecision(_ context.Context, d hemma.Decision) (peer.Request, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.refuse != nil {
 		return peer.Request{}, h.refuse
 	}
 	h.applied = append(h.applied, d)
-	return peer.Request{ID: d.RequestID}, nil
+	return peer.Request{ID: d.Request}, nil
 }
 
 func (h *fakeHub) appliedCount() int {
@@ -235,17 +226,13 @@ var future = time.Now().Add(time.Hour).Unix()
 func TestValidDecisionIsAppliedReportedAndCursorStored(t *testing.T) {
 	t.Parallel()
 	e := newPollerEnv(t)
-	e.hemma.decisions = []hemma.Decision{e.phone.decide(t, 3, "req_1", 2, fp, hemma.DecisionApprove, future)}
+	want := e.phone.decide(t, 3, "req_1", 2, fp, hemma.DecisionApprove, future)
+	e.hemma.decisions = []hemma.Decision{want}
 	if err := e.poller.poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(e.hub.applied) != 1 {
-		t.Fatalf("applied = %+v", e.hub.applied)
-	}
-	want := peer.Decision{RequestID: "req_1", Round: 2, Fingerprint: fp, Approve: true, ExpiresAt: time.Unix(future, 0)}
-	if got := e.hub.applied[0]; got.RequestID != want.RequestID || got.Round != want.Round || got.Fingerprint != want.Fingerprint ||
-		got.Approve != want.Approve || !got.ExpiresAt.Equal(want.ExpiresAt) {
-		t.Fatalf("applied %+v, want %+v", got, want)
+	if len(e.hub.applied) != 1 || e.hub.applied[0] != want {
+		t.Fatalf("applied = %+v, want %+v", e.hub.applied, want)
 	}
 	if got := e.hemma.stateCalls(); len(got) != 1 || got[0] != (stateCall{"ap_3", hemma.StateApplied, ""}) {
 		t.Fatalf("states = %+v", got)
@@ -255,143 +242,22 @@ func TestValidDecisionIsAppliedReportedAndCursorStored(t *testing.T) {
 	}
 }
 
-func TestDenyIsApplied(t *testing.T) {
+func TestRefusedDecisionReportsRefusedAndAdvancesCursor(t *testing.T) {
 	t.Parallel()
 	e := newPollerEnv(t)
-	e.hemma.decisions = []hemma.Decision{e.phone.decide(t, 1, "req_1", 1, fp, hemma.DecisionDeny, future)}
-	if err := e.poller.poll(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(e.hub.applied) != 1 || e.hub.applied[0].Approve {
-		t.Fatalf("applied = %+v", e.hub.applied)
-	}
-}
-
-func TestRefusedDecisions(t *testing.T) {
-	t.Parallel()
-	other := newPhone(t, "Other")
-	cases := map[string]struct {
-		decision func(e *pollerEnv) hemma.Decision
-		setup    func(e *pollerEnv)
-		note     string
-	}{
-		"bad signature": {
-			decision: func(e *pollerEnv) hemma.Decision {
-				d := e.phone.decide(t, 1, "req_1", 2, fp, hemma.DecisionApprove, future)
-				d.Decision = hemma.DecisionDeny // signed approve, claims deny
-				return d
-			},
-			note: noteBadSignature,
-		},
-		"signed by another key": {
-			decision: func(e *pollerEnv) hemma.Decision {
-				d := other.decide(t, 1, "req_1", 2, fp, hemma.DecisionApprove, future)
-				d.KeyID = e.phone.a.KeyID // claims the enrolled key's id
-				return d
-			},
-			note: noteBadSignature,
-		},
-		"wrong key id": {
-			decision: func(e *pollerEnv) hemma.Decision {
-				return other.decide(t, 1, "req_1", 2, fp, hemma.DecisionApprove, future)
-			},
-			note: noteNotEnrolled,
-		},
-		"no phone enrolled": {
-			decision: func(e *pollerEnv) hemma.Decision {
-				return e.phone.decide(t, 1, "req_1", 2, fp, hemma.DecisionApprove, future)
-			},
-			setup: func(e *pollerEnv) { e.hub.approver = nil },
-			note:  noteNoApprover,
-		},
-		"stale round": {
-			decision: func(e *pollerEnv) hemma.Decision {
-				return e.phone.decide(t, 1, "req_1", 2, fp, hemma.DecisionApprove, future)
-			},
-			setup: func(e *pollerEnv) { e.hub.refuse = peer.RefusedStale },
-			note:  string(peer.RefusedStale),
-		},
-	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			e := newPollerEnv(t)
-			if c.setup != nil {
-				c.setup(e)
-			}
-			e.hemma.decisions = []hemma.Decision{c.decision(e)}
-			if err := e.poller.poll(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			if len(e.hub.applied) != 0 {
-				t.Fatalf("applied %+v", e.hub.applied)
-			}
-			if got := e.hemma.stateCalls(); len(got) != 1 || got[0] != (stateCall{"ap_1", hemma.StateRefused, c.note}) {
-				t.Fatalf("states = %+v, want refused %q", got, c.note)
-			}
-			if v, _, _ := e.meta.Meta(context.Background(), MetaCursor); v != "1" {
-				t.Fatalf("cursor = %q, want 1", v)
-			}
-		})
-	}
-}
-
-// A replay (the hub hands the same decision out again, as after its own
-// restore) neither applies twice nor reports a refusal nor logs a warning.
-func TestReplayOfAppliedDecisionIsQuiet(t *testing.T) {
-	t.Parallel()
-	e := newPollerEnv(t)
-	d := e.phone.decide(t, 1, "req_1", 2, fp, hemma.DecisionApprove, future)
-	e.hemma.decisions = []hemma.Decision{d}
-	if err := e.poller.poll(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// The request has left parked: the real hub would refuse it now.
-	e.hub.refuse = peer.RefusedNotParked
-	// The hub's data was restored: the stored cursor is past anything it
-	// hands out, so it replays from 0.
-	if err := e.meta.SetMeta(context.Background(), MetaCursor, "0"); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.poller.poll(context.Background()); err != nil {
-		t.Fatalf("replay: %v", err)
-	}
-	if e.hub.appliedCount() != 1 {
-		t.Fatalf("applied %d times", e.hub.appliedCount())
-	}
-	got := e.hemma.stateCalls()
-	if len(got) != 2 || got[1].state != hemma.StateApplied {
-		t.Fatalf("states = %+v, want applied reported again (answered 409)", got)
-	}
-	if l := e.logs.String(); l != "" {
-		t.Fatalf("replay logged: %s", l)
-	}
-}
-
-// Applied but the state report failed: the cursor stays, the next poll gets
-// the decision again and reports it applied without applying it twice.
-func TestStateReportFailureRetriesWithoutReapplying(t *testing.T) {
-	t.Parallel()
-	e := newPollerEnv(t)
+	e.hub.refuse = peer.RefusedStale
 	e.hemma.decisions = []hemma.Decision{e.phone.decide(t, 1, "req_1", 2, fp, hemma.DecisionApprove, future)}
-	failing := &failingState{hemmaHub: e.hemma, failures: 1}
-	srv := httptest.NewServer(failing)
-	t.Cleanup(srv.Close)
-	e.poller.Client.BaseURL = srv.URL
-	if err := e.poller.poll(context.Background()); err == nil {
-		t.Fatal("a failed state report is not an error")
-	}
-	if v, ok, _ := e.meta.Meta(context.Background(), MetaCursor); ok && v != "0" {
-		t.Fatalf("cursor stored as %q after a failed report", v)
-	}
-	e.hub.refuse = peer.RefusedNotParked
 	if err := e.poller.poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if e.hub.appliedCount() != 1 {
-		t.Fatalf("applied %d times", e.hub.appliedCount())
+	if len(e.hub.applied) != 0 {
+		t.Fatalf("applied %+v", e.hub.applied)
 	}
-	if got := e.hemma.stateCalls(); len(got) != 1 || got[0].state != hemma.StateApplied {
+	if got := e.hemma.stateCalls(); len(got) != 1 || got[0] != (stateCall{"ap_1", hemma.StateRefused, string(peer.RefusedStale)}) {
 		t.Fatalf("states = %+v", got)
+	}
+	if v, _, _ := e.meta.Meta(context.Background(), MetaCursor); v != "1" {
+		t.Fatalf("cursor = %q, want 1", v)
 	}
 }
 

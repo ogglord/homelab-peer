@@ -136,6 +136,7 @@ func TestOpenAppliesSteps(t *testing.T) {
 		fmt.Sprintf("PRAGMA user_version = %d", schemaVersion),
 		steps[0], // 001_whole_request.sql already applied (prod state before step 2)
 		`INSERT INTO meta (key, value) VALUES ('schema_steps', '1')`,
+		`INSERT INTO meta (key, value) VALUES ('hemma_applied_decisions', '[]')`,
 		`INSERT INTO peer_requests (id, sender, target, text, state, expires_at, created_at, updated_at, park_grantable, granted_round)
 		 VALUES ('parent', 'homeassistant', 'homelab', 'p', 'done', NULL, 1, 1, 1, 1)`,
 		`INSERT INTO peer_requests (id, sender, target, text, state, expires_at, parent_id, created_at, updated_at)
@@ -160,8 +161,11 @@ func TestOpenAppliesSteps(t *testing.T) {
 		t.Fatalf("schema_steps %q %v %v, want %s", got, ok, err, want)
 	}
 	parent, err := s.Queries().GetPeerRequest(ctx, "parent")
-	if err != nil || parent.Text != "p" || !parent.ParkGrantable || parent.GrantedRound == nil || *parent.GrantedRound != 1 || parent.DeadlineAt != nil {
+	if err != nil || parent.Text != "p" || !parent.ParkGrantable || parent.GrantedRound == nil || *parent.GrantedRound != 1 || parent.DeadlineAt != nil || parent.DecidedRound != nil {
 		t.Fatalf("parent after rebuild: %+v %v", parent, err)
+	}
+	if _, ok, err := s.Meta(ctx, "hemma_applied_decisions"); err != nil || ok {
+		t.Fatalf("hemma_applied_decisions remained after migration: ok=%v err=%v", ok, err)
 	}
 	child, err := s.Queries().GetPeerRequest(ctx, "child")
 	if err != nil || child.ParentID == nil || *child.ParentID != "parent" || child.DeadlineAt == nil || *child.DeadlineAt != 9999999999999 {

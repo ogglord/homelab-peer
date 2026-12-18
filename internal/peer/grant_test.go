@@ -2,43 +2,13 @@ package peer
 
 import (
 	"context"
-	"crypto/elliptic"
-	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-)
 
-// The content text and hash match Hemma's fixture (copied to
-// internal/hemma/testdata): what the phone hashes from the fields it shows.
-func TestRequestContentFixture(t *testing.T) {
-	t.Parallel()
-	dir := filepath.Join("..", "hemma", "testdata")
-	raw, err := os.ReadFile(filepath.Join(dir, "approval-signing-v2.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var f struct{ Request, Sender, Host, Text, Content string }
-	if err := json.Unmarshal(raw, &f); err != nil {
-		t.Fatal(err)
-	}
-	txt, err := os.ReadFile(filepath.Join(dir, "approval-content-v1.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := RequestContentText(f.Request, f.Sender, f.Host, f.Text); got != string(txt) {
-		t.Fatalf("content text\n%q\nwant\n%q", got, txt)
-	}
-	if got := RequestContentHash(Request{ID: f.Request, Sender: f.Sender, Target: f.Host, Text: f.Text}); got != f.Content {
-		t.Fatalf("content hash %s, want %s", got, f.Content)
-	}
-	if !strings.Contains(f.Text, "\n") || !strings.ContainsRune(f.Text, 'å') {
-		t.Fatal("the fixture's text should carry a newline and a non-ASCII letter")
-	}
-}
+	"github.com/ogglord/homelab-peer/internal/hemma"
+)
 
 func TestWholeRequestOffered(t *testing.T) {
 	t.Parallel()
@@ -125,8 +95,9 @@ func (h *hub) parkGrantable(t *testing.T, target Caller, inst, id, step string, 
 }
 
 // A whole-request approval: refused unless the park offers it and the
-// content hash is the stored request's; applied, it approves the step once
-// and grants the request, which later rounds cannot grant again.
+// phone's v2 signature binds the stored request's content; applied, it
+// approves the step once and grants the request, which later rounds cannot
+// grant again.
 func TestWholeRequestApproval(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -138,12 +109,8 @@ func TestWholeRequestApproval(t *testing.T) {
 	if !parked.ParkGrantable || !WholeRequestOffered(parked) {
 		t.Fatalf("grantable park: %+v", parked)
 	}
-	content := RequestContentHash(parked)
 	exp := clk.now().Add(time.Minute)
-	whole := func(id string, round int64, fp, content string, approve bool) Decision {
-		return Decision{RequestID: id, Round: round, Fingerprint: fp, Approve: approve, Scope: ScopeRequest, Content: content, ExpiresAt: exp}
-	}
-	refused := func(d Decision, want DecisionRefused) {
+	refused := func(d hemma.Decision, want DecisionRefused) {
 		t.Helper()
 		_, err := h.svc.ApplyDecision(ctx, d)
 		var got DecisionRefused
@@ -151,21 +118,53 @@ func TestWholeRequestApproval(t *testing.T) {
 			t.Fatalf("%+v: %v, want %v", d, err, want)
 		}
 	}
-	refused(whole("r1", 1, stepHash, strings.Repeat("0", 64), true), RefusedContent)
-	refused(whole("r1", 1, stepHash, content, false), RefusedScope)
-	refused(Decision{RequestID: "r1", Round: 1, Fingerprint: stepHash, Approve: true, Scope: "everything", ExpiresAt: exp}, RefusedScope)
-	refused(whole("r1", 2, stepHash, content, true), RefusedStale)
+
+	// Phone shown another text: content hash differs, signature fails.
+	otherText := parked
+	otherText.Text = "just check uptime"
+	refused(defaultPhone.wholeDecision(t, otherText, 1, stepHash, exp), RefusedBadSignature)
+
+	// Step signature upgraded to scope=request fails signature check.
+	upgraded := defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp)
+	upgraded.Scope = hemma.ScopeRequest
+	refused(upgraded, RefusedBadSignature)
+
+	// Whole-request signature with scope dropped (old Hemma hub) fails closed.
+	dropped := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
+	dropped.Scope = ""
+	refused(dropped, RefusedBadSignature)
+
+	// Whole-request deny and unknown scope are refused as bad scope.
+	wholeDeny := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
+	wholeDeny.Decision = hemma.DecisionDeny
+	refused(wholeDeny, RefusedBadScope)
+
+	badScope := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
+	badScope.Scope = "everything"
+	refused(badScope, RefusedBadScope)
+
+	refused(defaultPhone.wholeDecision(t, parked, 2, stepHash, exp), RefusedStale)
+	unknown := parked
+	unknown.ID = "nope"
+	refused(defaultPhone.wholeDecision(t, unknown, 1, stepHash, exp), RefusedUnknown)
 	if r := h.req(t, "r1"); r.State != ReqParked || r.Granted() || !r.UpdatedAt.Equal(parked.UpdatedAt) {
 		t.Fatalf("a refused decision changed the request: %+v", r)
 	}
 
-	r, err := h.svc.ApplyDecision(ctx, whole("r1", 1, stepHash, content, true))
+	wholeD := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
+	r, err := h.svc.ApplyDecision(ctx, wholeD)
 	if err != nil || r.State != ReqApproved || r.StepHash != stepHash || !r.Granted() || r.GrantedRound != 1 {
 		t.Fatalf("whole-request approve: %+v %v", r, err)
 	}
 	if out := requestOut(r); !out.Granted {
 		t.Fatalf("request JSON: %+v", out)
 	}
+	// Exact replay of the whole-request approval is idempotent; a step
+	// decision for the same round is not a replay and is refused.
+	if rep, err := h.svc.ApplyDecision(ctx, wholeD); err != nil || rep.State != ReqApproved || !rep.Granted() {
+		t.Fatalf("replay whole-request approve: %+v %v", rep, err)
+	}
+	refused(defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp), RefusedNotParked)
 
 	// The next run claims it with the grant and parks again (a classifier
 	// block, or a forged grantable park): no second grant, the step only.
@@ -182,7 +181,7 @@ func TestWholeRequestApproval(t *testing.T) {
 	if err != nil || !again.Granted() || WholeRequestOffered(again) {
 		t.Fatalf("second park of a granted request: %+v %v", again, err)
 	}
-	refused(whole("r1", again.ApprovalCycles, sha("rm y"), RequestContentHash(again), true), RefusedScope)
+	refused(defaultPhone.wholeDecision(t, again, again.ApprovalCycles, sha("rm y"), exp), RefusedScope)
 	if r, err := h.decide(t, "r1", true); err != nil || r.State != ReqApproved || r.GrantedRound != 1 {
 		t.Fatalf("step approval of a granted request: %+v %v", r, err)
 	}
@@ -190,10 +189,23 @@ func TestWholeRequestApproval(t *testing.T) {
 	// A park the listener did not mark grantable takes the step only.
 	h.haRequest(t, "r2")
 	p2 := h.parkGrantable(t, homelab, labInst, "r2", testStep, false)
-	refused(whole("r2", 1, stepHash, RequestContentHash(p2), true), RefusedScope)
+	refused(defaultPhone.wholeDecision(t, p2, 1, stepHash, exp), RefusedScope)
 	if r, err := h.decide(t, "r2", true); err != nil || r.State != ReqApproved || r.Granted() {
 		t.Fatalf("step approval: %+v %v", r, err)
 	}
+	// A whole-request approval after the round's step approval is not a replay.
+	refused(defaultPhone.wholeDecision(t, p2, 1, stepHash, exp), RefusedNotParked)
+	if r := h.req(t, "r2"); r.Granted() {
+		t.Fatalf("granted after the round was decided: %+v", r)
+	}
+
+	// Old phone (v1 step approval on a grantable park) approves step only, grants nothing.
+	h.haRequest(t, "r5")
+	p5 := h.parkGrantable(t, homelab, labInst, "r5", testStep, true)
+	if r, err := h.svc.ApplyDecision(ctx, defaultPhone.stepDecision(t, "r5", 1, stepHash, hemma.DecisionApprove, exp)); err != nil || r.State != ReqApproved || r.Granted() {
+		t.Fatalf("old phone v1 step approval on grantable park: %+v %v", r, err)
+	}
+	refused(defaultPhone.wholeDecision(t, p5, 1, stepHash, exp), RefusedNotParked)
 
 	// Another sender's request is never offered whole, even if its run
 	// marks the park grantable: no listener rule would lift.
@@ -202,7 +214,7 @@ func TestWholeRequestApproval(t *testing.T) {
 	if WholeRequestOffered(p4) {
 		t.Fatalf("homelab's request offered whole: %+v", p4)
 	}
-	refused(whole("r4", 1, stepHash, RequestContentHash(p4), true), RefusedScope)
+	refused(defaultPhone.wholeDecision(t, p4, 1, stepHash, exp), RefusedScope)
 
 	// A limit park is never grantable.
 	h.haRequest(t, "r3")
@@ -227,14 +239,13 @@ func TestApproverChangeClearsGrants(t *testing.T) {
 		t.Helper()
 		h.haRequest(t, id)
 		p := h.parkGrantable(t, homelab, labInst, id, testStep, true)
-		r, err := h.svc.ApplyDecision(ctx, Decision{RequestID: id, Round: 1, Fingerprint: stepHash, Approve: true,
-			Scope: ScopeRequest, Content: RequestContentHash(p), ExpiresAt: clk.now().Add(time.Minute)})
+		r, err := h.svc.ApplyDecision(ctx, defaultPhone.wholeDecision(t, p, 1, stepHash, clk.now().Add(time.Minute)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return r
 	}
-	grant("open")
+	openReq := grant("open")
 	ended := grant("ended")
 	claimed, _, err := h.svc.Claim(ctx, homelab, "ended", ended.Attempt, labInst)
 	if err != nil {
@@ -246,10 +257,7 @@ func TestApproverChangeClearsGrants(t *testing.T) {
 	h.haRequest(t, "parked")
 	h.parkGrantable(t, homelab, labInst, "parked", testStep, true)
 
-	pub, keyID, _ := phoneKey(t, elliptic.P256())
-	if _, err := h.svc.EnrolApprover(ctx, EnrolIn{Code: h.svc.MintApproverCode().Code, PublicKey: pub, KeyID: keyID, Name: "iPhone"}); err != nil {
-		t.Fatal(err)
-	}
+	otherPhone.enrol(t, h, "iPhone")
 	if r := h.req(t, "open"); r.Granted() {
 		t.Fatalf("open request kept its grant: %+v", r)
 	}
@@ -259,9 +267,20 @@ func TestApproverChangeClearsGrants(t *testing.T) {
 	if r := h.req(t, "parked"); r.ApprovalCycles != 2 || !WholeRequestOffered(r) {
 		t.Fatalf("parked request after the new phone: %+v", r)
 	}
-	grantAgain := Decision{RequestID: "open", Round: 1, Fingerprint: stepHash, Approve: true, Scope: ScopeRequest,
-		Content: RequestContentHash(h.req(t, "open")), ExpiresAt: clk.now().Add(time.Minute)}
+	grantAgain := defaultPhone.wholeDecision(t, openReq, 1, stepHash, clk.now().Add(time.Minute))
 	if _, err := h.svc.ApplyDecision(ctx, grantAgain); err == nil {
 		t.Fatal("an old decision granted the request again")
+	}
+	if r := h.req(t, "open"); r.Granted() {
+		t.Fatalf("open request was granted again: %+v", r)
+	}
+	// Even if the original phone key is re-enrolled, replaying the round-1
+	// whole-request decision is read-only and never restores the cleared grant.
+	defaultPhone.enrol(t, h, "Original iPhone")
+	if rep, err := h.svc.ApplyDecision(ctx, grantAgain); err != nil || rep.Granted() {
+		t.Fatalf("replay after re-enrol: %+v %v", rep, err)
+	}
+	if r := h.req(t, "open"); r.Granted() {
+		t.Fatalf("open request had its grant restored by replay: %+v", r)
 	}
 }

@@ -254,14 +254,11 @@ func TestOutboxPendingAndDrop(t *testing.T) {
 	}
 }
 
-// decide is the operator's verified decision on parked request id's current
+// decide is the operator's signed decision on parked request id's current
 // round.
 func (r *runListener) decide(t *testing.T, id string, approve bool) {
 	t.Helper()
-	p := r.hub.Get(id)
-	if _, err := r.hub.Service().ApplyDecision(context.Background(), peer.Decision{
-		RequestID: id, Round: p.ApprovalCycles, Fingerprint: p.Fingerprint, Approve: approve, ExpiresAt: time.Now().Add(time.Minute),
-	}); err != nil {
+	if _, err := r.hub.Decide(r.hub.Get(id), approve, ""); err != nil {
 		t.Fatal(err)
 	}
 }

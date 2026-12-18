@@ -1,7 +1,12 @@
 package hemma
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -148,15 +153,57 @@ func TestFixtureV2(t *testing.T) {
 	if f.Scope != ScopeRequest || f.Decision != DecisionApprove {
 		t.Fatalf("fixture scope %q decision %q", f.Scope, f.Decision)
 	}
+	contentTxt, err := os.ReadFile(filepath.Join("testdata", "approval-content-v1.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.Text, "\n") || !strings.ContainsRune(f.Text, 'å') {
+		t.Fatal("the fixture's text should carry a newline and a non-ASCII letter")
+	}
+	if got := RequestContentText(f.Request, f.Sender, f.Host, f.Text); got != string(contentTxt) {
+		t.Fatalf("content text\n%q\nwant\n%q", got, contentTxt)
+	}
+	if got := RequestContentHash(f.Request, f.Sender, f.Host, f.Text); got != f.Content {
+		t.Fatalf("content hash %s, want %s", got, f.Content)
+	}
 	if got := SignedTextRequest(f.Request, f.Round, f.Step, f.Content, f.Expires); got != txt {
 		t.Fatalf("signed text\n%q\nwant\n%q", got, txt)
 	}
-	der, err := DecodeB64URL(f.PublicKey)
-	if err != nil || KeyID(der) != f.KeyID {
-		t.Fatalf("key id: %v", err)
+	if err := CheckPublicKey(f.PublicKey, f.KeyID); err != nil {
+		t.Fatalf("CheckPublicKey: %v", err)
 	}
 	if err := Verify(f.PublicKey, txt, f.Signature); err != nil {
 		t.Fatalf("fixture signature: %v", err)
+	}
+}
+
+func TestCheckPublicKey(t *testing.T) {
+	t.Parallel()
+	f, _ := loadFixture(t)
+	if err := CheckPublicKey(f.PublicKey, f.KeyID); err != nil {
+		t.Fatalf("valid key refused: %v", err)
+	}
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384DER, err := x509.MarshalPKIXPublicKey(&p384.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Pub := base64.RawURLEncoding.EncodeToString(p384DER)
+	std := strings.NewReplacer("-", "+", "_", "/").Replace(f.PublicKey)
+	for name, tc := range map[string]struct{ pub, id string }{
+		"empty":           {"", f.KeyID},
+		"wrong key id":    {f.PublicKey, strings.Repeat("0", 64)},
+		"padded key":      {f.PublicKey + "=", f.KeyID},
+		"standard base64": {std, f.KeyID},
+		"p384 curve":      {p384Pub, KeyID(p384DER)},
+		"not der":         {"YWJj", KeyID([]byte("abc"))},
+	} {
+		if err := CheckPublicKey(tc.pub, tc.id); err == nil {
+			t.Errorf("%s: accepted, want refused", name)
+		}
 	}
 }
 

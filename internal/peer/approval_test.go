@@ -20,7 +20,76 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ogglord/homelab-peer/internal/hemma"
 )
+
+type testSigner struct {
+	key   *ecdsa.PrivateKey
+	pub   string
+	keyID string
+}
+
+func mustTestSigner() testSigner {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		panic(err)
+	}
+	return testSigner{
+		key:   k,
+		pub:   base64.RawURLEncoding.EncodeToString(der),
+		keyID: hemma.KeyID(der),
+	}
+}
+
+var (
+	defaultPhone = mustTestSigner()
+	otherPhone   = mustTestSigner()
+)
+
+func (s testSigner) enrol(t *testing.T, h *hub, name string) {
+	t.Helper()
+	if _, err := h.svc.EnrolApprover(context.Background(), EnrolIn{
+		Code: h.svc.MintApproverCode().Code, PublicKey: s.pub, KeyID: s.keyID, Name: name,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s testSigner) sign(t *testing.T, text string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(text))
+	sig, err := ecdsa.SignASN1(rand.Reader, s.key, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func (s testSigner) stepDecision(t *testing.T, id string, round int64, fp, decision string, exp time.Time) hemma.Decision {
+	t.Helper()
+	ex := exp.Unix()
+	return hemma.Decision{
+		Request: id, Round: round, Fingerprint: fp, Decision: decision,
+		ExpiresAt: ex, KeyID: s.keyID,
+		Signature: s.sign(t, hemma.SignedText(id, round, fp, decision, ex)),
+	}
+}
+
+func (s testSigner) wholeDecision(t *testing.T, r Request, round int64, fp string, exp time.Time) hemma.Decision {
+	t.Helper()
+	ex := exp.Unix()
+	content := hemma.RequestContentHash(r.ID, r.Sender, r.Target, r.Text)
+	return hemma.Decision{
+		Request: r.ID, Round: round, Fingerprint: fp, Decision: hemma.DecisionApprove,
+		Scope: hemma.ScopeRequest, ExpiresAt: ex, KeyID: s.keyID,
+		Signature: s.sign(t, hemma.SignedTextRequest(r.ID, round, fp, content, ex)),
+	}
+}
 
 // call serves one request on handler h and returns the status and body.
 func call(t *testing.T, h http.Handler, method, path string, body any) (int, []byte) {
@@ -116,13 +185,15 @@ func (h *hub) parkStep(t *testing.T, id, step string) Request {
 	return r
 }
 
-// decide applies a decision on id's current round and fingerprint.
+// decide applies a signed step decision on id's current round and fingerprint.
 func (h *hub) decide(t *testing.T, id string, approve bool) (Request, error) {
 	t.Helper()
 	r := h.req(t, id)
-	return h.svc.ApplyDecision(context.Background(), Decision{
-		RequestID: id, Round: r.ApprovalCycles, Fingerprint: r.Fingerprint, Approve: approve, ExpiresAt: h.svc.now().Add(5 * time.Minute),
-	})
+	verb := hemma.DecisionDeny
+	if approve {
+		verb = hemma.DecisionApprove
+	}
+	return h.svc.ApplyDecision(context.Background(), defaultPhone.stepDecision(t, id, r.ApprovalCycles, r.Fingerprint, verb, h.svc.now().Add(5*time.Minute)))
 }
 
 func sha(s string) string {
@@ -235,8 +306,10 @@ func TestLimitAccounting(t *testing.T) {
 	}
 }
 
-// A decision applies only to the parked round and fingerprint it names,
-// before its own expiry and the park's; anything else changes nothing.
+// A decision verifies against the enrolled approver and applies only to the
+// parked round and fingerprint it names, before its own expiry and the
+// park's; an exact replay of the last applied decision succeeds idempotently;
+// anything else changes nothing.
 func TestApplyDecision(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -245,7 +318,7 @@ func TestApplyDecision(t *testing.T) {
 	h.request(t, "r1", "homeassistant")
 	parked := h.parkStep(t, "r1", "rm x")
 	exp := clk.now().Add(time.Minute)
-	refused := func(d Decision, want DecisionRefused) {
+	refused := func(d hemma.Decision, want DecisionRefused) {
 		t.Helper()
 		_, err := h.svc.ApplyDecision(ctx, d)
 		var got DecisionRefused
@@ -253,35 +326,89 @@ func TestApplyDecision(t *testing.T) {
 			t.Fatalf("%+v: %v, want %v", d, err, want)
 		}
 	}
-	refused(Decision{RequestID: "r1", Round: 2, Fingerprint: stepHash, Approve: true, ExpiresAt: exp}, RefusedStale)
-	refused(Decision{RequestID: "r1", Round: 1, Fingerprint: strings.Repeat("cd", 32), Approve: true, ExpiresAt: exp}, RefusedStale)
-	refused(Decision{RequestID: "r1", Round: 1, Fingerprint: stepHash, Approve: true, ExpiresAt: clk.now()}, RefusedExpired)
-	refused(Decision{RequestID: "nope", Round: 1, Fingerprint: stepHash, Approve: true, ExpiresAt: exp}, RefusedUnknown)
+	// Verification refusals.
+	flipped := defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp)
+	flipped.Decision = hemma.DecisionDeny
+	refused(flipped, RefusedBadSignature)
+
+	wrongKeyClaimingEnrolled := otherPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp)
+	wrongKeyClaimingEnrolled.KeyID = defaultPhone.keyID
+	refused(wrongKeyClaimingEnrolled, RefusedBadSignature)
+
+	refused(otherPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp), RefusedNotEnrolled)
+	refused(defaultPhone.stepDecision(t, "r1", 1, stepHash, "maybe", exp), RefusedBadDecision)
+
+	badScope := defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp)
+	badScope.Scope = "everything"
+	refused(badScope, RefusedBadScope)
+
+	// Transition-guard refusals.
+	refused(defaultPhone.stepDecision(t, "r1", 2, stepHash, hemma.DecisionApprove, exp), RefusedStale)
+	refused(defaultPhone.stepDecision(t, "r1", 1, strings.Repeat("cd", 32), hemma.DecisionApprove, exp), RefusedStale)
+	refused(defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, clk.now()), RefusedExpired)
+	refused(defaultPhone.stepDecision(t, "nope", 1, stepHash, hemma.DecisionApprove, exp), RefusedUnknown)
 	if r := h.req(t, "r1"); r.State != ReqParked || !r.UpdatedAt.Equal(parked.UpdatedAt) {
 		t.Fatalf("a refused decision changed the request: %+v", r)
 	}
 
-	r, err := h.svc.ApplyDecision(ctx, Decision{RequestID: "r1", Round: 1, Fingerprint: stepHash, Approve: true, ExpiresAt: exp})
+	// Valid approve (v1 empty scope, like old phones).
+	approveD := defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp)
+	r, err := h.svc.ApplyDecision(ctx, approveD)
 	if err != nil || r.State != ReqApproved || r.StepHash != stepHash || !r.DeadlineAt.Equal(clk.now().Add(QueueTTL)) {
 		t.Fatalf("approve: %+v %v", r, err)
 	}
-	refused(Decision{RequestID: "r1", Round: 1, Fingerprint: stepHash, Approve: false, ExpiresAt: exp}, RefusedNotParked)
+	// Exact replay (both empty scope and explicit "step") is idempotent,
+	// even after the decision's expiry and after the request moves on.
+	if rep, err := h.svc.ApplyDecision(ctx, approveD); err != nil || rep.State != ReqApproved || !rep.UpdatedAt.Equal(r.UpdatedAt) {
+		t.Fatalf("replay approve: %+v %v", rep, err)
+	}
+	explicitStep := approveD
+	explicitStep.Scope = hemma.ScopeStep
+	if rep, err := h.svc.ApplyDecision(ctx, explicitStep); err != nil || rep.State != ReqApproved {
+		t.Fatalf("replay approve (explicit step): %+v %v", rep, err)
+	}
+	// Forged signature on an already-applied round is still refused.
+	forgedReplay := approveD
+	forgedReplay.Signature = "AAAA"
+	refused(forgedReplay, RefusedBadSignature)
+	// A different decision on the decided round is refused, not a replay.
+	refused(defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionDeny, exp), RefusedNotParked)
 
+	// Move r1 to round 2 parked and past approveD's expiry: replaying round 1
+	// still succeeds without disturbing round 2.
+	h.parkStep(t, "r1", "rm z")
+	clk.set(exp.Add(time.Minute))
+	if rep, err := h.svc.ApplyDecision(ctx, approveD); err != nil || rep.State != ReqParked || rep.ApprovalCycles != 2 {
+		t.Fatalf("replay round 1 while parked on round 2: %+v %v", rep, err)
+	}
+
+	// Deny and replay of deny (must not emit a second result message).
 	h.request(t, "r2", "homeassistant")
 	h.parkStep(t, "r2", "rm y")
-	d, err := h.decide(t, "r2", false)
+	denyD := defaultPhone.stepDecision(t, "r2", 1, sha("rm y"), hemma.DecisionDeny, clk.now().Add(time.Minute))
+	d, err := h.svc.ApplyDecision(ctx, denyD)
 	if err != nil || d.State != ReqDenied {
 		t.Fatalf("deny: %+v %v", d, err)
+	}
+	if rep, err := h.svc.ApplyDecision(ctx, denyD); err != nil || rep.State != ReqDenied {
+		t.Fatalf("replay deny: %+v %v", rep, err)
 	}
 	if ms := h.results(t, "r2"); len(ms) != 1 || ms[0].Body != "denied" {
 		t.Fatalf("deny result messages %+v", ms)
 	}
+	refused(defaultPhone.stepDecision(t, "r2", 1, sha("rm y"), hemma.DecisionApprove, clk.now().Add(time.Minute)), RefusedNotParked)
 
 	// A park past its expiry the sweep has not reached yet is refused.
 	h.request(t, "r3", "homeassistant")
 	h.parkStep(t, "r3", testStep)
 	clk.set(clk.now().Add(QueueTTL))
-	refused(Decision{RequestID: "r3", Round: 1, Fingerprint: stepHash, Approve: true, ExpiresAt: clk.now().Add(time.Minute)}, RefusedExpired)
+	refused(defaultPhone.stepDecision(t, "r3", 1, stepHash, hemma.DecisionApprove, clk.now().Add(time.Minute)), RefusedExpired)
+
+	// No enrolled phone refuses everything, including replays of earlier rounds.
+	if err := h.svc.RevokeApprover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	refused(approveD, RefusedNoApprover)
 }
 
 // A park sends its prompt and records the delivery; an undelivered one is
@@ -383,6 +510,9 @@ func phoneKey(t *testing.T, c elliptic.Curve) (publicKey, keyID string, der []by
 func TestApproverEnrolment(t *testing.T) {
 	t.Parallel()
 	h, clk := reqHub(t)
+	if err := h.svc.RevokeApprover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	h.svc.cfg.EnrolURL = "https://peer.example.com/api/peer/approvers"
 	var enrolled []string
 	h.svc.cfg.OnEnrolled = func(name string) { enrolled = append(enrolled, name) }
@@ -584,17 +714,15 @@ func TestApproverChangeRoundsParkedRequestsAgain(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, clk := reqHub(t)
+	if err := h.svc.RevokeApprover(ctx); err != nil {
+		t.Fatal(err)
+	}
 	p := &signerPrompter{svc: h.svc}
 	h.svc.SetPrompter(p)
-	enrol := func(name string) string {
-		t.Helper()
-		pub, keyID, _ := phoneKey(t, elliptic.P256())
-		if _, err := h.svc.EnrolApprover(ctx, EnrolIn{Code: h.svc.MintApproverCode().Code, PublicKey: pub, KeyID: keyID, Name: name}); err != nil {
-			t.Fatal(err)
-		}
-		return keyID
-	}
-	first := enrol("iPhone")
+	firstPhone := defaultPhone
+	secondPhone := otherPhone
+	firstPhone.enrol(t, h, "iPhone")
+	first := firstPhone.keyID
 	h.hello(t, haCaller, haInst)
 	h.request(t, "step", "homeassistant")
 	h.parkStep(t, "step", testStep)
@@ -607,7 +735,8 @@ func TestApproverChangeRoundsParkedRequestsAgain(t *testing.T) {
 		t.Fatalf("first prompts %s", got)
 	}
 
-	second := enrol("iPad")
+	secondPhone.enrol(t, h, "iPad")
+	second := secondPhone.keyID
 	for id, fp := range map[string]string{"step": stepHash, "limit": sha("limit:2")} {
 		r := h.req(t, id)
 		if r.State != ReqParked || r.ApprovalCycles != 2 || r.Fingerprint != fp || !r.NotifiedAt.IsZero() || r.PromptID != "" {
@@ -624,7 +753,12 @@ func TestApproverChangeRoundsParkedRequestsAgain(t *testing.T) {
 	if got := strings.Join(withdrawn, ","); got != "prompt-step,prompt-limit" && got != "prompt-limit,prompt-step" {
 		t.Fatalf("withdrawn prompts %s", got)
 	}
-	_, err := h.svc.ApplyDecision(ctx, Decision{RequestID: "step", Round: 1, Fingerprint: stepHash, Approve: true, ExpiresAt: clk.now().Add(time.Minute)})
+	// Old phone's decision is refused as not enrolled; new phone's decision on the old round is stale.
+	_, err := h.svc.ApplyDecision(ctx, firstPhone.stepDecision(t, "step", 1, stepHash, hemma.DecisionApprove, clk.now().Add(time.Minute)))
+	if refused := DecisionRefused(""); !errors.As(err, &refused) || refused != RefusedNotEnrolled {
+		t.Fatalf("old phone's decision: %v", err)
+	}
+	_, err = h.svc.ApplyDecision(ctx, secondPhone.stepDecision(t, "step", 1, stepHash, hemma.DecisionApprove, clk.now().Add(time.Minute)))
 	if refused := DecisionRefused(""); !errors.As(err, &refused) || refused != RefusedStale {
 		t.Fatalf("old round's decision: %v", err)
 	}

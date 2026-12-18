@@ -264,6 +264,16 @@ func grantRowTx(ctx context.Context, q *store.Queries, id string, round int64) (
 	return n == 1, err
 }
 
+func recordDecisionTx(ctx context.Context, q *store.Queries, id string, round int64, fingerprint, scope, decision string) error {
+	return q.RecordPeerRequestDecision(ctx, store.RecordPeerRequestDecisionParams{
+		Round:       &round,
+		Fingerprint: &fingerprint,
+		Scope:       &scope,
+		Decision:    &decision,
+		ID:          id,
+	})
+}
+
 // finishRowTx is the only writer of ended states: the compare-and-set and,
 // when it holds, the request's result message for its sender, in the
 // caller's transaction.
@@ -328,8 +338,15 @@ func (d dbStore) MarkNotified(ctx context.Context, id string, round int64, promp
 const metaApprover = "peer_approver"
 
 func (d dbStore) Approver(ctx context.Context) (Approver, bool, error) {
-	v, ok, err := d.s.Meta(ctx, metaApprover)
-	if err != nil || !ok {
+	return getApproverTx(ctx, d.s.Queries())
+}
+
+func getApproverTx(ctx context.Context, q *store.Queries) (Approver, bool, error) {
+	v, err := q.GetMeta(ctx, metaApprover)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Approver{}, false, nil
+	}
+	if err != nil {
 		return Approver{}, false, err
 	}
 	var a Approver
@@ -432,6 +449,8 @@ func requestFrom(r store.PeerRequest) Request {
 		ParkKind: ParkKind(deref(r.ParkKind)), Fingerprint: deref(r.Fingerprint), ParkReason: deref(r.ParkReason),
 		SpentUSD: r.SpentUsd, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUsd, AllowanceSeconds: r.AllowanceSeconds,
 		ParkGrantable: r.ParkGrantable, GrantedRound: deref64(r.GrantedRound),
+		DecidedRound: deref64(r.DecidedRound), DecidedFingerprint: deref(r.DecidedFingerprint),
+		DecidedScope: deref(r.DecidedScope), DecidedDecision: deref(r.DecidedDecision),
 	}
 }
 

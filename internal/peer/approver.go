@@ -10,20 +10,17 @@ package peer
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
 // EnrolCodeTTL is how long an enrolment code is accepted.
@@ -108,8 +105,8 @@ func (s *Service) EnrolApprover(ctx context.Context, in EnrolIn) (Approver, erro
 	if n := utf8.RuneCountInString(in.Name); n == 0 || n > maxApproverName || strings.TrimSpace(in.Name) == "" {
 		return Approver{}, invalid("name must be 1 to 64 characters")
 	}
-	if err := checkApproverKey(in.PublicKey, in.KeyID); err != nil {
-		return Approver{}, err
+	if err := hemma.CheckPublicKey(in.PublicKey, in.KeyID); err != nil {
+		return Approver{}, ErrInvalidKey
 	}
 	a := Approver{KeyID: in.KeyID, PublicKey: in.PublicKey, Name: in.Name, EnrolledAt: now.UTC()}
 	var err error
@@ -145,28 +142,4 @@ func (s *Service) rerounded(ctx context.Context, parked []Request) {
 		s.withdraw(ctx, r, WithdrawApproverChange)
 		s.changed(r.ID)
 	}
-}
-
-// checkApproverKey accepts only an unpadded base64url SPKI DER of an ECDSA
-// P-256 public key whose lowercase hex SHA-256 is keyID.
-func checkApproverKey(publicKey, keyID string) error {
-	if publicKey == "" || strings.ContainsAny(publicKey, "=+/") {
-		return ErrInvalidKey
-	}
-	der, err := base64.RawURLEncoding.Strict().DecodeString(publicKey)
-	if err != nil {
-		return ErrInvalidKey
-	}
-	sum := sha256.Sum256(der)
-	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(keyID)) != 1 {
-		return ErrInvalidKey
-	}
-	pub, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return ErrInvalidKey
-	}
-	if k, ok := pub.(*ecdsa.PublicKey); !ok || k.Curve != elliptic.P256() {
-		return ErrInvalidKey
-	}
-	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ogglord/homelab-peer/internal/hemma"
 	"github.com/ogglord/homelab-peer/internal/store"
 )
 
@@ -369,41 +370,114 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 	return out, discarded, nil
 }
 
-// transitionDecide runs parked -> approved (trApprove) or parked -> denied
-// (trDeny) in one transaction.
-func (s *Service) transitionDecide(ctx context.Context, ds DecideSpec) (Request, error) {
+// transitionDecide verifies a signed decision against the enrolled approver
+// and runs parked -> approved (trApprove) or parked -> denied (trDeny) in one
+// transaction. An exact replay of the row's last applied decision returns
+// (r, true, nil) without writing or firing after-effects.
+func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now time.Time) (Request, bool, error) {
 	var rep transitionReport
+	var out Request
+	var replayed bool
 	var refused error
 	err := s.publishing(func() (*Message, error) {
 		var msg *Message
 		err := s.st.tx(ctx, func(q *store.Queries) error {
-			rep, msg, refused = transitionReport{}, nil, nil
-			r, ok, err := getRequest(ctx, q, ds.RequestID)
+			rep, out, msg, replayed, refused = transitionReport{}, Request{}, nil, false, nil
+			a, ok, err := getApproverTx(ctx, q)
 			switch {
 			case err != nil:
 				return err
 			case !ok:
-				refused = RefusedUnknown
+				refused = RefusedNoApprover
 				return nil
+			case d.KeyID != a.KeyID:
+				refused = RefusedNotEnrolled
+				return nil
+			case d.Decision != hemma.DecisionApprove && d.Decision != hemma.DecisionDeny:
+				refused = RefusedBadDecision
+				return nil
+			}
+			scope := hemma.ScopeStep
+			switch d.Scope {
+			case "", hemma.ScopeStep:
+			case hemma.ScopeRequest:
+				if d.Decision != hemma.DecisionApprove {
+					refused = RefusedBadScope
+					return nil
+				}
+				scope = hemma.ScopeRequest
+			default:
+				refused = RefusedBadScope
+				return nil
+			}
+
+			readReq := func() (Request, bool, error) {
+				if d.Request == "" || len(d.Request) > maxID {
+					return Request{}, false, nil
+				}
+				return getRequest(ctx, q, d.Request)
+			}
+
+			var r Request
+			if scope == hemma.ScopeStep {
+				signed := hemma.SignedText(d.Request, d.Round, d.Fingerprint, d.Decision, d.ExpiresAt)
+				if hemma.Verify(a.PublicKey, signed, d.Signature) != nil {
+					refused = RefusedBadSignature
+					return nil
+				}
+				var found bool
+				r, found, err = readReq()
+				if err != nil {
+					return err
+				}
+				if !found {
+					refused = RefusedUnknown
+					return nil
+				}
+			} else {
+				var found bool
+				r, found, err = readReq()
+				if err != nil {
+					return err
+				}
+				if !found {
+					refused = RefusedUnknown
+					return nil
+				}
+				content := hemma.RequestContentHash(r.ID, r.Sender, r.Target, r.Text)
+				signed := hemma.SignedTextRequest(d.Request, d.Round, d.Fingerprint, content, d.ExpiresAt)
+				if hemma.Verify(a.PublicKey, signed, d.Signature) != nil {
+					refused = RefusedBadSignature
+					return nil
+				}
+			}
+
+			if r.DecidedRound > 0 && r.DecidedRound == d.Round &&
+				r.DecidedFingerprint == d.Fingerprint &&
+				r.DecidedScope == scope &&
+				r.DecidedDecision == d.Decision {
+				out, replayed = r, true
+				return nil
+			}
+
+			switch {
 			case r.State != ReqParked:
 				refused = RefusedNotParked
 				return nil
-			case r.ApprovalCycles != ds.Round || r.Fingerprint == "" || r.Fingerprint != ds.Fingerprint:
+			case r.ApprovalCycles != d.Round || r.Fingerprint == "" || r.Fingerprint != d.Fingerprint:
 				refused = RefusedStale
 				return nil
-			case !ds.Now.Before(r.DeadlineAt):
+			case !now.Before(time.Unix(d.ExpiresAt, 0)) || !now.Before(r.DeadlineAt):
 				refused = RefusedExpired
 				return nil
-			case ds.Scope == ScopeRequest && (!ds.Approve || !WholeRequestOffered(r)):
+			case scope == hemma.ScopeRequest && !WholeRequestOffered(r):
 				refused = RefusedScope
 				return nil
-			case ds.Scope == ScopeRequest && ds.Content != RequestContentHash(r):
-				refused = RefusedContent
-				return nil
 			}
-			if !ds.Approve {
-				won, updated, m, err := finishRowTx(ctx, q, fromStates(trDeny), FinishSpec{
-					ID: r.ID, To: ReqDenied, Now: ds.Now,
+
+			if d.Decision == hemma.DecisionDeny {
+				won, _, m, err := finishRowTx(ctx, q, fromStates(trDeny), FinishSpec{
+					ID: r.ID, To: ReqDenied, Now: now,
 				})
 				if err != nil {
 					return err
@@ -411,23 +485,31 @@ func (s *Service) transitionDecide(ctx context.Context, ds DecideSpec) (Request,
 				if !won {
 					return errors.New("peer: deny lost its own transaction")
 				}
-				msg = m
+				if err := recordDecisionTx(ctx, q, r.ID, d.Round, d.Fingerprint, scope, d.Decision); err != nil {
+					return err
+				}
+				updated, _, err := getRequest(ctx, q, r.ID)
+				if err != nil {
+					return err
+				}
+				out, msg = updated, m
 				rep = transitionReport{from: r.State, to: ReqDenied, req: updated}
 				return nil
 			}
+
 			var addUSD float64
 			var addSeconds int64
 			if r.ParkKind == ParkLimit {
 				addUSD, addSeconds = AllowanceUSD, AllowanceSeconds
 			}
-			won, err := approveRowTx(ctx, q, fromStates(trApprove), r.ID, r.ApprovalCycles, r.Fingerprint, ds.ApprovedDeadlineAt, ds.Now, addUSD, addSeconds)
+			won, err := approveRowTx(ctx, q, fromStates(trApprove), r.ID, r.ApprovalCycles, r.Fingerprint, now.Add(QueueTTL), now, addUSD, addSeconds)
 			if err != nil {
 				return err
 			}
 			if !won {
 				return errors.New("peer: approve lost its own transaction")
 			}
-			if ds.Scope == ScopeRequest {
+			if scope == hemma.ScopeRequest {
 				if won, err = grantRowTx(ctx, q, r.ID, r.ApprovalCycles); err != nil {
 					return err
 				}
@@ -435,23 +517,30 @@ func (s *Service) transitionDecide(ctx context.Context, ds DecideSpec) (Request,
 					return errors.New("peer: grant lost its own transaction")
 				}
 			}
+			if err := recordDecisionTx(ctx, q, r.ID, d.Round, d.Fingerprint, scope, d.Decision); err != nil {
+				return err
+			}
 			updated, _, err := getRequest(ctx, q, r.ID)
 			if err != nil {
 				return err
 			}
+			out = updated
 			rep = transitionReport{from: r.State, to: ReqApproved, req: updated}
 			return nil
 		})
 		return msg, err
 	})
 	if err != nil {
-		return Request{}, err
+		return Request{}, false, err
 	}
 	if refused != nil {
-		return Request{}, refused
+		return Request{}, false, refused
+	}
+	if replayed {
+		return out, true, nil
 	}
 	s.applyEffects(ctx, rep)
-	return rep.req, nil
+	return out, false, nil
 }
 
 // transitionCancel runs open -> cancelled in one transaction. Cancelling an

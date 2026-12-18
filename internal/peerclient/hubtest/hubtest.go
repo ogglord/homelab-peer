@@ -6,7 +6,13 @@ package hubtest
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
+	"encoding/base64"
 	"io"
 	"log/slog"
 	"net"
@@ -18,9 +24,30 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ogglord/homelab-peer/internal/hemma"
 	"github.com/ogglord/homelab-peer/internal/peer"
 	"github.com/ogglord/homelab-peer/internal/store"
 )
+
+var (
+	testPhoneKey   *ecdsa.PrivateKey
+	testPhonePub   string
+	testPhoneKeyID string
+)
+
+func init() {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		panic(err)
+	}
+	testPhoneKey = k
+	testPhonePub = base64.RawURLEncoding.EncodeToString(der)
+	testPhoneKeyID = hemma.KeyID(der)
+}
 
 // Hub is a hub service on a temp-dir database.
 type Hub struct {
@@ -43,7 +70,38 @@ func New(t testing.TB) *Hub {
 	t.Cleanup(func() { st.Close() })
 	h := &Hub{t: t, path: path, st: st}
 	h.Restart()
+	if _, err := h.svc.EnrolApprover(context.Background(), peer.EnrolIn{
+		Code: h.svc.MintApproverCode().Code, PublicKey: testPhonePub, KeyID: testPhoneKeyID, Name: "Test Phone",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	return h
+}
+
+// Decide signs and applies an operator decision on parked request r using
+// the hub's enrolled test phone.
+func (h *Hub) Decide(r peer.Request, approve bool, scope string) (peer.Request, error) {
+	h.t.Helper()
+	verb := hemma.DecisionDeny
+	if approve {
+		verb = hemma.DecisionApprove
+	}
+	exp := time.Now().Add(time.Minute).Unix()
+	text := hemma.SignedText(r.ID, r.ApprovalCycles, r.Fingerprint, verb, exp)
+	if scope == hemma.ScopeRequest {
+		content := hemma.RequestContentHash(r.ID, r.Sender, r.Target, r.Text)
+		text = hemma.SignedTextRequest(r.ID, r.ApprovalCycles, r.Fingerprint, content, exp)
+	}
+	sum := sha256.Sum256([]byte(text))
+	sig, err := ecdsa.SignASN1(rand.Reader, testPhoneKey, sum[:])
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return h.Service().ApplyDecision(context.Background(), hemma.Decision{
+		Request: r.ID, Round: r.ApprovalCycles, Fingerprint: r.Fingerprint,
+		Decision: verb, Scope: scope, ExpiresAt: exp,
+		KeyID: testPhoneKeyID, Signature: base64.RawURLEncoding.EncodeToString(sig),
+	})
 }
 
 // Restart replaces the service on the same database, like a hub restart:

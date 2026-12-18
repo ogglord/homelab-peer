@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ogglord/homelab-peer/internal/hemma"
 	"github.com/ogglord/homelab-peer/internal/peer"
 	"github.com/ogglord/homelab-peer/internal/peerclient"
 	"github.com/ogglord/homelab-peer/internal/peerclient/hubtest"
@@ -173,10 +174,7 @@ func TestRunWholeRequestApprovalLoop(t *testing.T) {
 	if !parked.ParkGrantable || !peer.WholeRequestOffered(parked) || parked.Step != `Bash {"command":"hostname"}` {
 		t.Fatalf("park: %+v", parked)
 	}
-	if _, err := r.hub.Service().ApplyDecision(context.Background(), peer.Decision{
-		RequestID: parked.ID, Round: parked.ApprovalCycles, Fingerprint: parked.Fingerprint, Approve: true,
-		Scope: peer.ScopeRequest, Content: peer.RequestContentHash(parked), ExpiresAt: time.Now().Add(time.Minute),
-	}); err != nil {
+	if _, err := r.hub.Decide(parked, true, hemma.ScopeRequest); err != nil {
 		t.Fatal(err)
 	}
 	r.eventually(t, "the granted run to finish", func() bool { return r.hub.Get("req-ha").State.Terminal() })

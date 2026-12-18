@@ -204,6 +204,15 @@ UPDATE peer_requests SET granted_round = approval_cycles
 WHERE id = sqlc.arg(id) AND state = 'approved' AND approval_cycles = sqlc.arg(round)
   AND park_grantable AND granted_round IS NULL;
 
+-- Record the last applied decision on the row (single replay guard).
+-- name: RecordPeerRequestDecision :exec
+UPDATE peer_requests
+SET decided_round = sqlc.arg(round),
+    decided_fingerprint = sqlc.arg(fingerprint),
+    decided_scope = sqlc.arg(scope),
+    decided_decision = sqlc.arg(decision)
+WHERE id = sqlc.arg(id);
+
 -- An approver change clears every grant of a request not ended: the phone
 -- that signed it no longer decides.
 -- name: ClearPeerRequestGrants :execrows
