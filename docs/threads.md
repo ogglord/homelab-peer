@@ -3,7 +3,7 @@ title: Peer threads: a request becomes a conversation
 date: 2026-12-18
 module: internal/peer, internal/peerclient, internal/hemma, cmd/peer
 tags: [peer, threads, approval, hemma, design]
-status: agreed with the owner 2026-12-18; nothing built; building waits for Team Lead
+status: agreed with the owner 2026-12-18, revised the same day for docs/adr/0001-no-mixed-fleets.md and docs/request-lifecycle.md; nothing built; building waits for Team Lead
 ---
 
 # Peer threads
@@ -51,8 +51,14 @@ The owner also accepted these, which I proposed (2026-12-18):
 - A run may still start **one** thread on another host, as a run may send a
   request today, and never from a thread approved whole.
 - At most 100 messages in a thread, at most 16 KiB of text each.
-- Today's requests become threads with one message. Old CLIs and listeners
-  keep working.
+- Today's requests become threads with one message.
+
+**Revised later on 2026-12-18** (`docs/adr/0001-no-mixed-fleets.md`): there
+are no paths for old CLIs, listeners, Hemma hubs or phones. Every part
+updates together, and the thread states come by a table rebuild. Threads
+build on the lifecycle module in `docs/request-lifecycle.md`, which also
+lists what threads must fix: what a claim authorises, and the allowance
+across turns.
 
 ## 1. What a thread is
 
@@ -220,14 +226,12 @@ grant, when all the starter's messages fit on the screen uncut together
 1-64 printable ASCII characters without spaces. Otherwise the phone offers
 the step only.
 
-### `scope=request` after threads
+### `scope=request` goes
 
-An old phone knows `scope=request` only. The hub still offers it, and only on
-a thread with one starter message, where `hemma-request-v1` covers exactly
-the same text. Its grant then covers **only the current turn**, because the
-old confirmation says "only this request". The next starter message parks
-step by step again. A new phone offers `thread` and no longer shows
-`request`.
+With threads, every request is a thread, so the hub offers `thread` and no
+longer `request`. There is no path for an old phone
+(`docs/adr/0001-no-mixed-fleets.md`): threads go live only once the Hemma app
+that signs `scope=thread` is on TestFlight.
 
 New fixtures, checked on every side as the v2 ones are:
 `fixtures/approval-signing-v2-thread.{txt,json}` and
@@ -323,7 +327,7 @@ carries it.
   the step. At most the last 20 messages; the starter's messages are always
   all there when the whole-thread choice is offered.
 - **A new button, Godkänn hela tråden…,** with the confirmation above. It
-  replaces Godkänn hela begäran… when the prompt offers `thread`.
+  replaces Godkänn hela begäran….
 - **Signing** `hemma-approval-v2` with `scope=thread` and the
   `hemma-thread-v1` content hash, built from what the screen shows. Step
   approvals and denies stay `hemma-approval-v1`, byte for byte.
@@ -348,44 +352,36 @@ carries it.
 
 | Where | Field | Rule |
 | --- | --- | --- |
-| CLI to hub, send | `thread` (bool) | `true` from a new CLI: the thread stays open after the first answer. Absent (an old CLI): the hub closes the thread after its first turn, so an old CLI sees a request as today. |
 | CLI to hub, reply | `POST /v1/threads/<id>/messages` | the starter's text; needs `request` in the caller's grant. |
 | CLI to hub, close | `POST /v1/threads/<id>/close` | the starter only, or the owner on the page. |
-| Hub, request JSON | `messages`, `turn`, `closed_reason` | new members; old readers ignore them. |
-| Listener to hub, hello | `features: ["threads"]`, `data_addr` | the hub sends a second turn only to a listener that says `threads`; to an old one it refuses the reply and names the host to update. |
+| Hub, request JSON | `messages`, `turn`, `closed_reason` | new members. |
+| Listener to hub, hello | `data_addr` | the box's data address (section 5). |
 | Hub to listener, claim | `thread.new_messages`, `thread.history` | the history only when the listener says it has no session for the thread. |
-| Hub to Hemma, prompt | `scopes`, `thread` | `["step","thread"]` (or `"request"` on a one-message thread for old phones); `thread` holds the messages the phone shows. |
-| Phone to Hemma, Hemma to hub | `scope` | adds `thread`. |
+| Hub to Hemma, prompt | `scopes`, `thread` | `["step","thread"]`; `thread` holds the messages the phone shows. |
+| Phone to Hemma, Hemma to hub | `scope` | `request` is replaced by `thread`. |
 
-The schema step is `db/migrations/002_threads.sql`, additive as `001` is: a
-`peer_messages` table (thread id, seq, side, text, created, delivered_at,
-read_at, turn outcome), and on `peer_requests` the thread columns
-(`thread_open`, `closed_reason`, `closes_at`, and `granted_scope`, which says
-whether `granted_round` holds a `request` or a `thread` grant). Every
-existing request gets message 1 from its text and its result as message 2,
-and is closed. A rollback to a hub without threads needs no restore: it
-ignores the new table and columns, and sees each thread as its first request.
+The schema step rebuilds `peer_requests` (back up the database first):
+`idle` and `closed` join the state `CHECK` and the transition table
+(`docs/request-lifecycle.md`), and the row gets `closed_reason`, `closes_at`
+and `granted_scope`. Thread messages go in a new table,
+`peer_thread_messages` (thread id, seq, side, text, created, delivered_at,
+read_at, turn outcome): the name `peer_messages` is taken by today's status
+and result notes. Every existing request gets message 1 from its text and
+its result as message 2, and is closed. A rollback is a restore.
 
 ## 8. Rollout
 
-Every mix of old and new parts keeps working; an old part means threads (or
-the whole-thread choice) are not offered there.
+Every part updates together (`docs/adr/0001-no-mixed-fleets.md`); there is no
+mixed fleet to support.
 
-1. **homelab-peer lands**: hub, CLI, listener and skill. The hub offers
-   `thread` to Hemma, which an old Hemma hub drops, so the phone still
-   offers the step or `request`.
-2. **The hub is deployed**, then the listeners update (homelab, devbox, the
-   MacBook).
-3. **Hemma lands**: the Hemma hub and the add-on's new `peer`, which ship to
-   Home Assistant on merge.
-4. **The Hemma app** goes to TestFlight when the owner says so.
-
-| Old part | Effect |
-| --- | --- |
-| Hub | No threads: one request, one result, as today. |
-| CLI | Its sends close after the first answer. |
-| Target's listener | The hub refuses a reply to that host and names it. |
-| Hemma hub or app | No `thread` choice; `request` on a one-message thread, covering that turn only. |
+1. **Before threads**: the lifecycle module and the approval contract
+   (`docs/request-lifecycle.md`).
+2. **homelab-peer and Hemma land** together: hub, CLI, listener and skill;
+   the Hemma hub and the add-on's new `peer`.
+3. **The Hemma app** that signs `scope=thread` goes to TestFlight.
+4. **Then all at once**: back up the hub's database, deploy the hub, update
+   every listener (homelab, devbox, the MacBook, the add-on), and install the
+   app.
 
 ## Alternatives rejected
 
@@ -412,8 +408,6 @@ the whole-thread choice) are not offered there.
 - That `claude --resume` works for a headless run in the same worktree after
   hours or days, with the gate's hooks, and on the HA box under `/data`.
 - How large a 7-day thread's session gets, and its cost when resumed.
-- That an old Hemma hub passes an unknown scope through, or drops it, without
-  failing the prompt. The whole-request rollout says it drops it.
 - Home Assistant's live hub grant: `docs/peer-hub-tailnet-identity.md` shows
   `homeassistant` with `result` and `status` only, but it starts requests
   today, and starting and replying to threads needs `request`.
