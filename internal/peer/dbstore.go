@@ -174,7 +174,7 @@ func (d dbStore) CreateRequest(ctx context.Context, r Request, files []peerdata.
 		for _, f := range files {
 			if err := q.InsertPeerFile(ctx, store.InsertPeerFileParams{
 				ThreadID: r.ID, Seq: 1, Name: f.Name, Size: f.Size, Sha256: f.SHA256,
-				FromHost: r.Sender, ToHost: r.Target, CreatedAt: now,
+				FromHost: r.Sender, ToHost: r.Target, State: string(FilePending), CreatedAt: now,
 			}); err != nil {
 				return err
 			}

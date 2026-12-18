@@ -118,6 +118,9 @@ func startRunsWith(t *testing.T, runSteps string, listenArgs []string, env ...st
 		"PEERCLIENT_TEST_BIN="+exe,
 		"PATH="+filepath.Join(td, "bin")+":"+os.Getenv("PATH"),
 		"PEER_HUB_URL="+h.ha.URL(),
+		// Not this host's own spool and results folders.
+		"PEER_SPOOL_DIR="+t.TempDir(),
+		"XDG_DATA_HOME="+t.TempDir(),
 		"FAKE_CLAUDE_RECORD="+h.record,
 		"CLAUDE_CONFIG_DIR="+t.TempDir(),
 		"FAKE_CLAUDE_STEPS="+runSteps,

@@ -138,14 +138,15 @@ type parkBody struct {
 }
 
 type resultPostBody struct {
-	Attempt     int64       `json:"attempt"`
-	Instance    string      `json:"instance"`
-	Outcome     TurnOutcome `json:"outcome"`
-	Reason      FailReason  `json:"reason,omitempty"`
-	RequestID   string      `json:"request_id"`
-	SpentUSD    float64     `json:"spent_usd,omitempty"`
-	Summary     string      `json:"summary,omitempty"`
-	UsedSeconds int64       `json:"used_seconds,omitempty"`
+	Attempt     int64           `json:"attempt"`
+	Instance    string          `json:"instance"`
+	Outcome     TurnOutcome     `json:"outcome"`
+	Reason      FailReason      `json:"reason,omitempty"`
+	RequestID   string          `json:"request_id"`
+	SpentUSD    float64         `json:"spent_usd,omitempty"`
+	Summary     string          `json:"summary,omitempty"`
+	UsedSeconds int64           `json:"used_seconds,omitempty"`
+	Files       []peerdata.File `json:"files,omitempty"`
 }
 
 type resultAckJSON struct {

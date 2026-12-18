@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ func (h *hub) helloReceiver(t *testing.T, c Caller, inst string) {
 	t.Helper()
 	if _, err := h.svc.Hello(context.Background(), c, HelloIn{
 		Instance: inst, StartedAt: t0, SupportsRequireApproval: true, ConnAddr: receiverAddr,
-		Data: DataCaps{Receive: true, Port: peerdata.DataPort, Features: []string{FeatureFiles}},
+		Data: DataCaps{Receive: true, Port: peerdata.DataPort, Features: []string{FeatureFiles, FeatureResults}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -220,5 +221,88 @@ func TestFileReportsMoveTheTurn(t *testing.T) {
 	}
 	if r := h.req(t, "r3"); r.State != ReqIdle || r.LastTurnOutcome != TurnExpired || !strings.Contains(r.Summary, "files did not all reach") {
 		t.Fatalf("expired: %+v", r)
+	}
+}
+
+// A target's result files go back to the starter: recorded with the
+// target's message, announced to both for an hour, and never moving the
+// thread. A starter that cannot receive them gets the text, and the target
+// drops its copies.
+func TestResultFilesGoToTheStarter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, clk := reqHub(t)
+	ha := h.connect(t, haCaller, haInst, true)
+	lab := h.connect(t, homelab, "homelab-1", true)
+	post := func(id string, files ...peerdata.File) {
+		t.Helper()
+		if _, err := h.svc.Send(ctx, homelab, Send{ID: id, Kind: KindRequest, Target: haCaller.Host, Text: "make a report"}); err != nil {
+			t.Fatal(err)
+		}
+		co, err := h.svc.Claim(ctx, haCaller, id, 0, haInst, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileFrames(ha)
+		fileFrames(lab)
+		if _, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: id, Instance: haInst, Attempt: co.Request.Attempt, Outcome: TurnDone, Summary: "here", Files: files}); err != nil || discarded {
+			t.Fatalf("result with files: %v %v", err, discarded)
+		}
+	}
+	post("r1", fileA)
+	r, err := h.svc.Request(ctx, homelab, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := r.Messages[len(r.Messages)-1]
+	if r.State != ReqIdle || last.Side != SideTarget || len(last.Files) != 1 || last.Files[0].State != FilePending {
+		t.Fatalf("result files: %s %+v", r.State, last)
+	}
+	want := FileFrame{ThreadID: "r1", Seq: last.Seq, Name: fileA.Name, Size: fileA.Size, SHA256: fileA.SHA256,
+		From: haCaller.Host, FromAddr: receiverAddr, To: homelab.Host, ToAddr: receiverAddr + ":7791",
+		ExpiresAt: clk.now().Add(ResultFileTTL), Result: true}
+	for _, s := range []*sub{ha, lab} {
+		fr := fileFrames(s)
+		if len(fr) != 1 || !fr[0].ExpiresAt.Equal(want.ExpiresAt) {
+			t.Fatalf("result frames: %+v", fr)
+		}
+		fr[0].ExpiresAt = want.ExpiresAt
+		if fr[0] != want {
+			t.Fatalf("result frame = %+v, want %+v", fr[0], want)
+		}
+	}
+	// Closing the thread does not drop them: they still go to the starter.
+	if _, err := h.svc.Close(ctx, homelab, "r1"); err != nil {
+		t.Fatal(err)
+	}
+	if fr := fileFrames(ha); slices.ContainsFunc(fr, func(f FileFrame) bool { return f.Drop }) {
+		t.Fatalf("closing dropped result files: %+v", fr)
+	}
+	if err := h.svc.ReportFile(ctx, homelab, FileReport{ThreadID: "r1", Seq: last.Seq, SHA256: fileA.SHA256, State: ReportReceived}); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = h.svc.Request(ctx, homelab, "r1")
+	if f := r.Messages[len(r.Messages)-1].Files[0]; f.State != FileReceived || r.State != ReqClosed {
+		t.Fatalf("after received: %s %+v", r.State, f)
+	}
+
+	// After an hour a pending result file is no longer offered.
+	post("r2", fileB)
+	fileFrames(lab)
+	clk.set(clk.now().Add(ResultFileTTL + time.Minute))
+	h.svc.offerFiles(ctx, homelab.Host)
+	if fr := fileFrames(lab); len(fr) != 0 {
+		t.Fatalf("expired result offered: %+v", fr)
+	}
+
+	// A starter whose listener does not take results gets none.
+	h.connect(t, homelab, "homelab-2", false)
+	post("r3", fileB)
+	r, _ = h.svc.Request(ctx, homelab, "r3")
+	if f := r.Messages[len(r.Messages)-1].Files; len(f) != 1 || f[0].State != FileFailed {
+		t.Fatalf("undeliverable result file: %+v", f)
+	}
+	if fr := fileFrames(ha); len(fr) != 1 || !fr[0].Drop || !fr[0].Result {
+		t.Fatalf("target not told to drop: %+v", fr)
 	}
 }

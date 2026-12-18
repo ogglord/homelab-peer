@@ -548,8 +548,8 @@ func (q *Queries) GrantPeerRequest(ctx context.Context, arg GrantPeerRequestPara
 
 const insertPeerFile = `-- name: InsertPeerFile :exec
 
-INSERT INTO peer_files (thread_id, seq, name, size, sha256, from_host, to_host, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO peer_files (thread_id, seq, name, size, sha256, from_host, to_host, state, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertPeerFileParams struct {
@@ -560,6 +560,7 @@ type InsertPeerFileParams struct {
 	Sha256    string
 	FromHost  string
 	ToHost    string
+	State     string
 	CreatedAt int64
 }
 
@@ -574,6 +575,7 @@ func (q *Queries) InsertPeerFile(ctx context.Context, arg InsertPeerFileParams) 
 		arg.Sha256,
 		arg.FromHost,
 		arg.ToHost,
+		arg.State,
 		arg.CreatedAt,
 	)
 	return err
@@ -872,12 +874,20 @@ func (q *Queries) ListDuePeerRequests(ctx context.Context, deadlineAt *int64) ([
 }
 
 const listOpenPeerFilesForHost = `-- name: ListOpenPeerFilesForHost :many
-SELECT f.thread_id, f.seq, f.name, f.size, f.sha256, f.from_host, f.to_host, r.deadline_at
+SELECT f.thread_id, f.seq, f.name, f.size, f.sha256, f.from_host, f.to_host, f.created_at, r.deadline_at,
+       CAST(f.from_host = r.target AS INTEGER) AS result
 FROM peer_files f JOIN peer_requests r ON r.id = f.thread_id
-WHERE r.state = 'receiving' AND f.state = 'pending'
+WHERE f.state = 'pending'
   AND (f.from_host = ?1 OR f.to_host = ?1)
-ORDER BY r.created_at, f.thread_id, f.seq, f.name
+  AND ((f.from_host = r.sender AND r.state = 'receiving')
+    OR (f.from_host = r.target AND f.created_at > ?2))
+ORDER BY f.created_at, f.thread_id, f.seq, f.name
 `
+
+type ListOpenPeerFilesForHostParams struct {
+	Host         string
+	ResultCutoff int64
+}
 
 type ListOpenPeerFilesForHostRow struct {
 	ThreadID   string
@@ -887,13 +897,16 @@ type ListOpenPeerFilesForHostRow struct {
 	Sha256     string
 	FromHost   string
 	ToHost     string
+	CreatedAt  int64
 	DeadlineAt *int64
+	Result     int64
 }
 
-// The pending files host pushes or receives, of threads still receiving
-// them, with the turn's deadline.
-func (q *Queries) ListOpenPeerFilesForHost(ctx context.Context, host string) ([]ListOpenPeerFilesForHostRow, error) {
-	rows, err := q.db.QueryContext(ctx, listOpenPeerFilesForHost, host)
+// The pending files host pushes or receives: a starter's files while their
+// turn is receiving (until its deadline), and the target's result files
+// posted after result_cutoff (for an hour).
+func (q *Queries) ListOpenPeerFilesForHost(ctx context.Context, arg ListOpenPeerFilesForHostParams) ([]ListOpenPeerFilesForHostRow, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenPeerFilesForHost, arg.Host, arg.ResultCutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -909,7 +922,9 @@ func (q *Queries) ListOpenPeerFilesForHost(ctx context.Context, host string) ([]
 			&i.Sha256,
 			&i.FromHost,
 			&i.ToHost,
+			&i.CreatedAt,
 			&i.DeadlineAt,
+			&i.Result,
 		); err != nil {
 			return nil, err
 		}

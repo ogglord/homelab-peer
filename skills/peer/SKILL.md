@@ -24,7 +24,7 @@ this host's listener runs is fine.
 | Reply in an open thread (resumes the target's Claude session) | `peer reply <id> [--wait] [--return-on-park] - <<'EOF'` … `EOF` |
 | Close a thread when the job is done (frees target worktree) | `peer close <id>` (or `peer cancel <id>`) |
 | Tell a host where something stands | `peer send status --target <host> --phase info\|started\|progress\|blocked\|done\|failed "<text>"` |
-| Wait for the target's next message (exits 2 on park with `--return-on-park`) | `peer wait [--return-on-park] --timeout 5m <id>` |
+| Wait for the target's next message (exits 2 on park with `--return-on-park`) | `peer wait [--return-on-park] [--out DIR] --timeout 5m <id>` |
 | Inspect a thread's recorded status | `peer status <id>` |
 | Inspect a thread's full conversation, receipts and grant (marks read) | `peer show <id>` |
 | What other hosts sent here | `peer inbox`, then `peer result <sender> <id>` |
@@ -64,6 +64,8 @@ Requests sent to this host are run by its listener, not this session.
   under `.peer/in/<id>/1/`. Only hosts whose listener says `files` in `peer
   hosts` receive files (not the Home Assistant box yet), and this host's
   listener must be running. Replies carry no files.
+- A target's run can send files back (its prompt says where). `peer wait`
+  prints their paths when they arrive; `--out DIR` copies them there.
 - `--wait` is a boolean flag (default timeout 10m; change it with `--timeout`,
   never `--wait 8m`). It streams state changes and linked progress notes as
   they happen (JSON lines with `--json`), marks the target's messages read, and

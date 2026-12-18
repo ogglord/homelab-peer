@@ -44,6 +44,9 @@ type Envelope struct {
 	// Files are the starter's files in the run's directory, checked
 	// against the SHA-256 the starter sent.
 	Files []EnvelopeFile
+	// OutDir, when set, is where the run leaves files for the starter,
+	// relative to its directory.
+	OutDir string
 }
 
 // EnvelopeFile is one received file; Path is relative to the run's
@@ -146,6 +149,10 @@ func (e Envelope) SystemPrompt() string {
 		for _, f := range e.Files {
 			w("- %q (%d bytes, sha256 %s)\n", f.Path, f.Size, f.SHA256)
 		}
+	}
+	if e.OutDir != "" {
+		w("\n## Files for the starter\n\n")
+		w("To send files back with your answer, write them into `%s` (create it; plain files only, no folders): at most 16 files, 32 MiB each, 64 MiB together. They go to %s with your structured output when this turn ends. Never put a secret in one.\n", e.OutDir, e.Sender)
 	}
 	w("\n## Reply protocol\n\n")
 	w("Run these exactly as shown (the `peer` command first, no prefixes):\n\n")

@@ -546,17 +546,26 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 
 	checkout, checkoutErr = r.checkoutFor(req.Repo)
 	var o Outcome
+	var dir string // the run's directory, once prepared
 	if checkoutErr != nil {
 		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: checkoutErr.Error()}
 	} else if claim.RemainingUSD <= 0 || claim.RemainingSeconds <= 0 {
 		// Nothing left to run on: ask for more instead of starting.
 		reason := "the request's cost or time allowance is used up"
 		o = Outcome{State: RunParked, Reason: reason, Park: &ParkRecord{Kind: ParkLimit, Reason: reason, At: time.Now().UTC()}}
-	} else if dir, err := r.runDir(ctx, req.ID, checkout); err != nil {
+	} else if dir, err = r.runDir(ctx, req.ID, checkout); err != nil {
+		dir = ""
 		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: "preparing the run worktree: " + err.Error()}
 	} else if env.Files, err = r.takeFiles(ctx, dir, checkout, req.ID, claim.Thread); err != nil {
 		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: "the starter's files: " + err.Error()}
 	} else {
+		if r.cfg.Files != nil {
+			env.OutDir = outDir(req.ID)
+			if claim.ApprovedStepHash == "" && !claim.LimitApproved {
+				// A new turn: an earlier turn's leftovers are not this one's result.
+				_ = clearOut(dir, req.ID)
+			}
+		}
 		// Best-effort read receipt as the run starts with the messages in its envelope.
 		_ = r.client.MarkThreadRead(ctx, ref)
 		o = r.launcher.Run(ctx, RunSpec{
@@ -594,7 +603,17 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 	if req.ParentID != nil && *req.ParentID != "" {
 		defer r.finish(pctx, req.ID, checkout)
 	}
-	if err := r.cfg.Outbox.Post(pctx, r.hub, o.Result(ref)); err != nil {
+	result := o.Result(ref)
+	if dir != "" && r.cfg.Files != nil {
+		files, skipped := r.cfg.Files.SpoolResults(req.ID, dir)
+		result.Files = files
+		if len(skipped) > 0 {
+			log.Warn("result files not sent", "skipped", strings.Join(skipped, "; "))
+			result.Summary = truncRunes(strings.TrimSpace(result.Summary+"\n\n(Files not sent: "+strings.Join(skipped, "; ")+")"), maxSummaryRunes)
+		}
+		_ = clearOut(dir, req.ID)
+	}
+	if err := r.cfg.Outbox.Post(pctx, r.hub, result); err != nil {
 		log.Warn("posting the result failed; kept in the outbox when retryable", "outcome", o.State, "error", err)
 		return
 	}
@@ -612,7 +631,7 @@ const filesDirName = ".peer"
 func (r *runner) takeFiles(ctx context.Context, dir, checkout, id string, t ClaimThread) ([]EnvelopeFile, error) {
 	var out []EnvelopeFile
 	add := func(m ThreadMessage, must bool) error {
-		if len(m.Files) == 0 {
+		if len(m.Files) == 0 || m.Side != "starter" {
 			return nil
 		}
 		rel := filepath.Join(filesDirName, "in", runDirName(id), strconv.FormatInt(m.Seq, 10))

@@ -138,6 +138,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 							&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "with --wait, how long to wait"},
 							&cli.BoolFlag{Name: "return-on-park", Usage: "with --wait, exit 2 as soon as the request parks for approval"},
 							&cli.BoolFlag{Name: "require-approval", Usage: "park on every call outside the allow list for phone approval, even from a trusted sender"},
+							&cli.StringFlag{Name: "out", Usage: "with --wait and the turn done, copy the target's result files into this folder"},
 							&cli.StringSliceFlag{Name: "file", Usage: "file to send with the request, pushed host to host (repeatable; at most 16 files, 32 MiB each, 64 MiB in all)"},
 						},
 						Action: e.sendRequest,
@@ -164,6 +165,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					&cli.BoolFlag{Name: "wait", Usage: "wait for the target's next message, as `peer wait`"},
 					&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "with --wait, how long to wait"},
 					&cli.BoolFlag{Name: "return-on-park", Usage: "with --wait, exit 2 as soon as the thread parks for approval"},
+					&cli.StringFlag{Name: "out", Usage: "with --wait and the turn done, copy the target's result files into this folder"},
 				},
 				Action: e.reply,
 			},
@@ -175,6 +177,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Flags: []cli.Flag{
 					&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "how long to wait"},
 					&cli.BoolFlag{Name: "return-on-park", Usage: "exit 2 as soon as the thread parks for approval"},
+					&cli.StringFlag{Name: "out", Usage: "with the turn done, copy the target's result files into this folder"},
 				},
 				Action: e.wait,
 			},
@@ -706,8 +709,16 @@ func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout t
 
 	outcome := derefStr(lastReq.LastTurnOutcome)
 	ok := (lastReq.State == peerclient.StateIdle || (lastReq.State == peerclient.StateClosed && derefStr(lastReq.ClosedReason) == "child_done")) && outcome == peerclient.StateDone
+	var files []resultFile
+	if lastReq.TurnEnded() {
+		var err error
+		if files, err = e.resultFiles(c, cl, id, deadline); err != nil {
+			fmt.Fprintln(e.err, "result files:", err)
+			ok = false
+		}
+	}
 	if asJSON {
-		writeJSON(e.out, map[string]any{"success": ok, "terminal": lastReq.Terminal(), "request": lastReq})
+		writeJSON(e.out, map[string]any{"success": ok, "terminal": lastReq.Terminal(), "request": lastReq, "result_files": files})
 	} else {
 		status := lastReq.State
 		if lastReq.State == peerclient.StateIdle && outcome != "" {
@@ -737,11 +748,81 @@ func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout t
 			line += "\n" + body
 		}
 		fmt.Fprintln(e.out, line)
+		for _, f := range files {
+			fmt.Fprintf(e.out, "file %q %d bytes [%s]", f.Name, f.Size, f.State)
+			if f.Path != "" {
+				fmt.Fprintf(e.out, " %s", f.Path)
+			}
+			fmt.Fprintln(e.out)
+		}
 	}
 	if !ok {
 		return errReported
 	}
 	return nil
+}
+
+// resultFile is one result file of the target's last message as `peer wait`
+// reports it: Path is set once it is on this host (in --out when given).
+type resultFile struct {
+	peerclient.FileInfo
+	Path string `json:"path,omitempty"`
+}
+
+// resultFiles waits until the files of thread id's last target message are
+// no longer pending (or deadline, or their hour is over), and returns them
+// with their local paths, checked against their SHA-256 and copied into
+// --out when given. A file that did not arrive is an error only with --out.
+func (e env) resultFiles(c *cli.Context, cl *peerclient.Client, id string, deadline time.Time) ([]resultFile, error) {
+	var last peerclient.ThreadMessage
+	for {
+		r, err := cl.Request(c.Context, id)
+		if err != nil {
+			return nil, err
+		}
+		last = peerclient.ThreadMessage{}
+		for _, m := range r.Messages {
+			if m.Side == "target" {
+				last = m
+			}
+		}
+		pending := slices.ContainsFunc(last.Files, func(f peerclient.FileInfo) bool { return f.State == peerclient.FilePending })
+		if !pending || !time.Now().Before(deadline) || time.Since(last.CreatedAt) > peerclient.ResultFileTTL {
+			break
+		}
+		if !sleepUntil(c.Context, min(time.Second, time.Until(deadline))) {
+			return nil, c.Context.Err()
+		}
+	}
+	if len(last.Files) == 0 {
+		return nil, nil
+	}
+	dir, err := peerclient.ResultsDir()
+	if err != nil {
+		return nil, err
+	}
+	var files []resultFile
+	var missing []string
+	for _, f := range last.Files {
+		rf := resultFile{FileInfo: f}
+		if f.State == peerclient.FileReceived {
+			p, ok, err := peerclient.ResultFile(dir, id, last.Seq, f, c.String("out"))
+			if err != nil {
+				return nil, fmt.Errorf("file %q: %w", f.Name, err)
+			}
+			if ok {
+				rf.Path = p
+			}
+		}
+		if rf.Path == "" {
+			missing = append(missing, strconv.Quote(f.Name))
+		}
+		files = append(files, rf)
+	}
+	if c.String("out") != "" && len(missing) > 0 {
+		return files, fmt.Errorf("not on this host: %s", strings.Join(missing, ", "))
+	}
+	return files, nil
 }
 
 // ── status / show / hosts ───────────────────────────────────────────────
@@ -880,7 +961,13 @@ func (e env) show(c *cli.Context) error {
 			}
 			fmt.Fprintf(e.out, "  #%d %s %s [%s]%s\n%s\n", tm.Seq, tm.CreatedAt.Local().Format(time.DateTime), who, receipt, extra, tm.Text)
 			for _, f := range tm.Files {
-				fmt.Fprintf(e.out, "    file %q %d bytes sha256 %s… [%s]\n", f.Name, f.Size, f.SHA256[:min(12, len(f.SHA256))], f.State)
+				fmt.Fprintf(e.out, "    file %q %d bytes sha256 %s… [%s]", f.Name, f.Size, f.SHA256[:min(12, len(f.SHA256))], f.State)
+				if dir, err := peerclient.ResultsDir(); err == nil && tm.Side == "target" && f.State == peerclient.FileReceived {
+					if p, ok, _ := peerclient.ResultFile(dir, r.ID, tm.Seq, f, ""); ok {
+						fmt.Fprintf(e.out, " %s", p)
+					}
+				}
+				fmt.Fprintln(e.out)
 			}
 		}
 	} else {
@@ -1301,10 +1388,11 @@ func stateDir(c *cli.Context) (string, error) {
 }
 
 // filesConfig is the listener's data plane: it pushes what `peer send
-// --file` spooled on this host, and receives files when this listener runs
-// requests itself. The Home Assistant add-on (--data-addr-socket) does not
-// receive yet (docs/p2p-data-plane.md, phase 3). Nil when there is no spool
-// and nothing to receive.
+// --file` and finished runs spooled on this host, receives the result files
+// of the threads this host starts, and receives a starter's files when this
+// listener runs requests itself. The Home Assistant add-on
+// (--data-addr-socket) does not receive yet (docs/p2p-data-plane.md, phase
+// 3). Nil when there is no spool and nothing to receive.
 func filesConfig(c *cli.Context, log *slog.Logger, runs bool) (*peerclient.DataPlane, error) {
 	d := &peerclient.DataPlane{Log: log}
 	if spool, err := peerclient.SpoolDir(); err != nil {
@@ -1312,14 +1400,21 @@ func filesConfig(c *cli.Context, log *slog.Logger, runs bool) (*peerclient.DataP
 	} else {
 		d.Spool = spool
 	}
-	if runs && c.String("data-addr-socket") == "" {
-		state, err := stateDir(c)
+	if c.String("data-addr-socket") == "" {
+		results, err := peerclient.ResultsDir()
 		if err != nil {
 			return nil, err
 		}
-		d.Quarantine = filepath.Join(state, "files", "in")
+		d.Results = results
+		if runs {
+			state, err := stateDir(c)
+			if err != nil {
+				return nil, err
+			}
+			d.Quarantine = filepath.Join(state, "files", "in")
+		}
 	}
-	if d.Spool == "" && d.Quarantine == "" {
+	if d.Spool == "" && d.Quarantine == "" && d.Results == "" {
 		return nil, nil
 	}
 	return d, nil

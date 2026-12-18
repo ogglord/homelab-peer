@@ -418,10 +418,11 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 	var out Request
 	var discarded bool
 	var refused error
+	var drops []FileFrame
 	err := s.publishing(func() (*Message, error) {
 		var msg *Message
 		err := s.st.tx(ctx, func(q *store.Queries) error {
-			rep, out, msg, discarded, refused = transitionReport{}, Request{}, nil, false, nil
+			rep, out, msg, discarded, refused, drops = transitionReport{}, Request{}, nil, false, nil, nil
 			r, ok, err := getRequest(ctx, q, rs.ID)
 			if err != nil {
 				return err
@@ -448,6 +449,15 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 			if !won {
 				return errors.New("peer: result finish lost its own transaction")
 			}
+			if len(rs.Files) > 0 {
+				seq, err := q.MaxThreadMessageSeq(ctx, r.ID) // the target message just added
+				if err != nil {
+					return err
+				}
+				if drops, err = s.resultFilesTx(ctx, q, updated, seq, rs.Files, rs.Now); err != nil {
+					return err
+				}
+			}
 			out, msg = updated, m
 			rep = transitionReport{from: r.State, to: updated.State, req: updated, turnOutcome: rs.Outcome}
 			return nil
@@ -462,6 +472,12 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 	}
 	if !discarded {
 		s.applyEffects(ctx, rep)
+		if len(rs.Files) > 0 {
+			for _, fr := range drops {
+				s.broker.publishFile(fr)
+			}
+			s.offerFiles(ctx, out.Target)
+		}
 	}
 	return out, discarded, nil
 }

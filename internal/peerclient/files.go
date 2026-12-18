@@ -1,6 +1,7 @@
 package peerclient
 
-// Files with requests (docs/p2p-data-plane.md, phase 1), on the hosts.
+// Files with messages (docs/p2p-data-plane.md, phases 1 and 2), on the
+// hosts.
 //
 // `peer send request --file` copies each file into this host's spool and
 // sends its name, size and SHA-256 with the request. The hub announces the
@@ -12,6 +13,11 @@ package peerclient
 // towards it, and accepts only the exact bytes the hub announced from that
 // host, into a quarantine folder under names it makes up. The claim moves
 // them into the run's directory.
+//
+// A run's result files go the other way (phase 2): the run leaves them in
+// .peer/out/ of its directory, the listener copies them into its spool and
+// posts them with the result, and the starter's listener keeps what it
+// receives under ResultsDir, where `peer wait` and `peer show` find them.
 
 import (
 	"context"
@@ -58,6 +64,7 @@ const (
 	spoolMaxAge        = 25 * time.Hour             // the 24 h queue window and an hour
 	quarantineMaxAge   = 7*24*time.Hour + time.Hour // the 7-day thread and an hour
 	partMaxAge         = time.Hour
+	resultSpoolMaxAge  = 2 * time.Hour // a result file's hour to arrive, and an hour
 	janitorEvery       = 10 * time.Minute
 	pushRetryMin       = time.Second
 	pushRetryMax       = time.Minute
@@ -65,12 +72,92 @@ const (
 	dataMaxHeaderBytes = 8 << 10
 )
 
-// SpoolDir is where `peer send --file` leaves its copies and this host's
-// listener pushes them from: tmpfs on Linux ($XDG_RUNTIME_DIR/peer/spool, or
-// /run/peer/spool as root), the user's temporary folder on macOS. The CLI and
-// the listener must run as the same user.
+// ResultsDir is where a listener keeps the result files it received:
+// <dir>/<thread>/<seq>/<name>, $XDG_DATA_HOME/peer/results or
+// ~/.local/share/peer/results.
+func ResultsDir() (string, error) {
+	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
+		return filepath.Join(d, "peer", "results"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "share", "peer", "results"), nil
+}
+
+// ResultPath is where result file name of message seq of thread is kept.
+func ResultPath(dir, thread string, seq int64, name string) string {
+	return filepath.Join(dir, runDirName(thread), strconv.FormatInt(seq, 10), name)
+}
+
+// ResultFileTTL is how long a result file may take to reach the starter
+// (the hub's ResultFileTTL).
+const ResultFileTTL = time.Hour
+
+// ResultFile returns the path of a received result file in dir, once it has
+// the bytes the target sent; ok is false otherwise. With out set, it copies
+// the file there first (a new file named f.Name) and returns that path.
+// The results folder is the user's: it is read through os.Root, so a link
+// there cannot lead outside it, and the bytes are checked against the hash.
+func ResultFile(dir, thread string, seq int64, f FileInfo, out string) (path string, ok bool, err error) {
+	if !peerdata.ValidFileName(f.Name) || !peerdata.ValidSHA256(f.SHA256) {
+		return "", false, nil
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", false, nil
+	}
+	defer root.Close()
+	rel := filepath.Join(runDirName(thread), strconv.FormatInt(seq, 10), f.Name)
+	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", false, nil
+	}
+	defer in.Close()
+	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
+		return "", false, nil
+	}
+	var dst *os.File
+	var w io.Writer = io.Discard
+	if out != "" {
+		if err := os.MkdirAll(out, 0o755); err != nil {
+			return "", false, err
+		}
+		if dst, err = os.OpenFile(filepath.Join(out, f.Name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); err != nil {
+			return "", false, err
+		}
+		w = dst
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(w, h), io.LimitReader(in, peerdata.MaxFileSize+1))
+	good := err == nil && hex.EncodeToString(h.Sum(nil)) == f.SHA256
+	if dst != nil {
+		if cerr := dst.Close(); err == nil {
+			err = cerr
+		}
+		if !good {
+			_ = os.Remove(dst.Name())
+		}
+	}
+	if !good {
+		return "", false, err
+	}
+	if dst != nil {
+		return dst.Name(), true, nil
+	}
+	return filepath.Join(dir, rel), true, nil
+}
+
+// SpoolDir is where `peer send --file` and finished runs leave copies and
+// this host's listener pushes them from: $PEER_SPOOL_DIR when set (the Home
+// Assistant add-on keeps it on disk), else tmpfs on Linux
+// ($XDG_RUNTIME_DIR/peer/spool, or /run/peer/spool as root), the user's
+// temporary folder on macOS. The CLI and the listener must agree on it.
 func SpoolDir() (string, error) {
 	switch {
+	case os.Getenv(EnvSpoolDir) != "":
+		return os.Getenv(EnvSpoolDir), nil
 	case runtime.GOOS == "darwin":
 		return filepath.Join(os.TempDir(), "peer", "spool"), nil
 	case os.Geteuid() == 0:
@@ -79,6 +166,19 @@ func SpoolDir() (string, error) {
 		return filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "peer", "spool"), nil
 	}
 	return "", errors.New("no spool for files: XDG_RUNTIME_DIR is not set")
+}
+
+// EnvSpoolDir overrides SpoolDir.
+const EnvSpoolDir = "PEER_SPOOL_DIR"
+
+// lowOnMemory reports whether a spool copy of n bytes would leave less than
+// minMemAvailable; only a tmpfs spool (the default on Linux) takes memory.
+func lowOnMemory(n int64) (int64, bool) {
+	if os.Getenv(EnvSpoolDir) != "" {
+		return 0, false
+	}
+	avail, ok := memAvailable()
+	return avail, ok && avail-n < minMemAvailable
 }
 
 // fileKey addresses one file of one message.
@@ -93,6 +193,22 @@ func keyOf(f FileFrame) fileKey { return fileKey{f.ThreadID, f.Seq, f.SHA256} }
 // fileName is a file's name in the spool and the quarantine, under its
 // thread's directory: chosen here, never the sender's name.
 func (k fileKey) fileName() string { return strconv.FormatInt(k.seq, 10) + "-" + k.sha }
+
+// resultSpoolName is a new name for a result file's spool copy: the listener
+// copies it before the hub numbers the message, so the name cannot carry the
+// seq. Each copy gets its own name, so two turns sending the same bytes hold
+// one copy each; a push reads any copy with the hash and removes the one it
+// read, so the count stays right.
+func resultSpoolName(sha string) string {
+	return "r-" + strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + sha
+}
+
+// resultCopies are the spool copies of result file f, oldest name first.
+func (d *DataPlane) resultCopies(f FileFrame) []string {
+	m, _ := filepath.Glob(filepath.Join(d.Spool, runDirName(f.ThreadID), "r-*-"+f.SHA256))
+	slices.Sort(m)
+	return m
+}
 
 // SpoolFiles copies paths into the spool for message 1 of request id and
 // returns what the request carries. Each copy is read-only, so a later change
@@ -126,7 +242,7 @@ func SpoolFiles(id string, paths []string) (files []peerdata.File, cleanup func(
 	if held+total > maxSpool {
 		return nil, cleanup, fmt.Errorf("the spool holds %d bytes waiting to be pushed; %d more would pass its %d (256 MiB)", held, total, maxSpool)
 	}
-	if avail, ok := memAvailable(); ok && avail-total < minMemAvailable {
+	if avail, low := lowOnMemory(total); low {
 		return nil, cleanup, fmt.Errorf("only %d bytes of memory available; copying %d bytes into the spool would leave less than 1 GiB", avail, total)
 	}
 	dir := filepath.Join(spool, runDirName(id))
@@ -196,14 +312,19 @@ func spoolCopy(path, dir string) (peerdata.File, error) {
 }
 
 // DataPlane is a listener's part of the data plane: it pushes the files this
-// host sends, and with Quarantine set it receives files on its data port.
+// host sends, and with Quarantine or Results set it receives files on its
+// data port.
 type DataPlane struct {
 	Client *Client
-	// Spool holds the copies `peer send --file` left (SpoolDir).
+	// Spool holds the copies `peer send --file` and finished runs left
+	// (SpoolDir).
 	Spool string
-	// Quarantine, when set, enables receiving: received files wait there
-	// until a claim moves them into the run's directory.
+	// Quarantine, when set, receives a starter's files for this host's runs:
+	// they wait there until a claim moves them into the run's directory.
 	Quarantine string
+	// Results, when set, receives the result files of the threads this host
+	// started (ResultsDir).
+	Results string
 	// WhoIsSocket is the tailscaled socket to ask; "" finds the default.
 	WhoIsSocket string
 	Log         *slog.Logger
@@ -253,7 +374,14 @@ func (d *DataPlane) start(ctx context.Context) {
 // sees it, and returns what the hello says: receive and files when the port
 // is open, nothing otherwise.
 func (d *DataPlane) caps(ctx context.Context) DataCaps {
-	if d.Quarantine == "" {
+	var features []string
+	if d.Quarantine != "" {
+		features = append(features, "files")
+	}
+	if d.Results != "" {
+		features = append(features, "results")
+	}
+	if len(features) == 0 {
 		return DataCaps{}
 	}
 	d.mu.Lock()
@@ -265,7 +393,7 @@ func (d *DataPlane) caps(ctx context.Context) DataCaps {
 			return DataCaps{}
 		}
 	}
-	return DataCaps{Receive: true, Port: peerdata.DataPort, Features: []string{"files"}}
+	return DataCaps{Receive: true, Port: peerdata.DataPort, Features: features}
 }
 
 func (d *DataPlane) listen(ctx context.Context) error {
@@ -278,8 +406,13 @@ func (d *DataPlane) listen(ctx context.Context) error {
 	if err != nil || !ip.Is4() || !IsTailnetIP(id.DataAddr) {
 		return fmt.Errorf("the hub sees this host at %q, not a tailnet IPv4 address", id.DataAddr)
 	}
-	if err := os.MkdirAll(d.Quarantine, 0o700); err != nil {
-		return err
+	for _, dir := range []string{d.Quarantine, d.Results} {
+		if dir == "" {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
 	}
 	ln, err := net.Listen("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(peerdata.DataPort)))
 	if err != nil {
@@ -328,18 +461,22 @@ func (d *DataPlane) frame(f FileFrame) {
 		if cancel := d.pushes[k]; cancel != nil {
 			cancel()
 		}
-		_ = os.Remove(d.spoolPath(k))
-		if d.Quarantine != "" {
+		if f.From == d.host {
+			_ = os.Remove(d.spoolPath(f))
+		}
+		if f.To == d.host && !f.Result && d.Quarantine != "" {
 			_ = os.Remove(d.quarantinePath(k))
 		}
 		return
 	}
-	if f.To == d.host && d.Quarantine != "" {
+	if root, rel := d.dest(f); f.To == d.host && root != "" {
 		d.expected[k] = f
-		if _, err := os.Stat(d.quarantinePath(k)); err == nil {
-			// Received before the hub heard of it (a restart, the hub away).
-			go d.report(f, FileReceived)
-		}
+		go func() {
+			if has(root, rel, f.SHA256) {
+				// Received before the hub heard of it (a restart, the hub away).
+				d.report(f, FileReceived)
+			}
+		}()
 	}
 	if f.From == d.host && f.ToAddr != "" && d.Spool != "" && d.pushes[k] == nil {
 		ctx, cancel := context.WithCancel(d.ctx)
@@ -348,8 +485,42 @@ func (d *DataPlane) frame(f FileFrame) {
 	}
 }
 
-func (d *DataPlane) spoolPath(k fileKey) string {
-	return filepath.Join(d.Spool, runDirName(k.thread), k.fileName())
+// spoolPath is the copy to push for f: a starter's file has one name, a
+// result file any of its copies ("" when there is none).
+func (d *DataPlane) spoolPath(f FileFrame) string {
+	if f.Result {
+		if c := d.resultCopies(f); len(c) > 0 {
+			return c[0]
+		}
+		return filepath.Join(d.Spool, runDirName(f.ThreadID), "r-none-"+f.SHA256)
+	}
+	return filepath.Join(d.Spool, runDirName(f.ThreadID), keyOf(f).fileName())
+}
+
+// dest is where a received file goes: a root this listener owns and the
+// path in it; "" when this listener does not receive f's kind.
+func (d *DataPlane) dest(f FileFrame) (root, rel string) {
+	if f.Result {
+		if d.Results == "" {
+			return "", ""
+		}
+		return d.Results, filepath.Join(runDirName(f.ThreadID), strconv.FormatInt(f.Seq, 10), f.Name)
+	}
+	if d.Quarantine == "" {
+		return "", ""
+	}
+	return d.Quarantine, filepath.Join(runDirName(f.ThreadID), keyOf(f).fileName())
+}
+
+// has reports whether root holds rel with the bytes of sha.
+func has(root, rel, sha string) bool {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	got, err := hashIn(r, rel)
+	return err == nil && got == sha
 }
 
 func (d *DataPlane) quarantinePath(k fileKey) string {
@@ -407,26 +578,32 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 
 	d.mu.Lock()
 	f, ok := d.expected[k]
+	d.mu.Unlock()
 	// One answer for anything not announced to this caller, so it learns
 	// nothing about what is expected.
 	if !ok || f.From != host || !who.owns(f.FromAddr) || !who.owns(ip) || time.Now().After(f.ExpiresAt) {
-		d.mu.Unlock()
 		d.refuse(w, http.StatusNotFound, "not announced for this caller", r, nil)
 		return
 	}
-	final := d.quarantinePath(k)
-	_, statErr := os.Stat(final)
+	root, rel := d.dest(f)
+	here := r.ContentLength == f.Size && has(root, rel, f.SHA256) // hashed without the lock
+	d.mu.Lock()
 	var status int
 	switch {
+	case !hasKey2(d.expected, k):
+		status = http.StatusNotFound // dropped while it was hashed
 	case r.ContentLength != f.Size:
 		status = http.StatusBadRequest
-	case statErr == nil:
+	case !hasKey(d.inflight, k) && here:
 		status = http.StatusOK // already here: the pusher missed the answer
 	case hasKey(d.inflight, k):
 		status = http.StatusConflict
 	case len(d.inflight) >= maxPushesIn || d.perHost[host] >= maxPushesInPerHost:
 		status = http.StatusServiceUnavailable
 	default:
+		// shortcut: result files do not count; they stay until the janitor
+		// takes them after quarantineMaxAge. Count them too if a host's
+		// results ever fill its disk.
 		used, _ := dirSize(d.Quarantine)
 		for _, n := range d.inflight {
 			used += n
@@ -455,7 +632,7 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 		d.mu.Unlock()
 	}()
 
-	got, err := d.write(w, r, k, f, final)
+	got, err := d.write(w, r, f, root, rel)
 	switch {
 	case err != nil:
 		d.refuse(w, http.StatusBadRequest, "transfer cut", r, err)
@@ -472,23 +649,43 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 
 func hasKey(m map[fileKey]int64, k fileKey) bool { _, ok := m[k]; return ok }
 
+func hasKey2(m map[fileKey]FileFrame, k fileKey) bool { _, ok := m[k]; return ok }
+
 func (d *DataPlane) refuse(w http.ResponseWriter, status int, why string, r *http.Request, err error) {
 	d.Log.Warn("data port refused a push", "status", status, "why", why, "remote", r.RemoteAddr, "error", err)
 	w.Header().Set("Connection", "close")
 	w.WriteHeader(status)
 }
 
-// write receives the body into a new file beside final and renames it there
-// once it is exactly f.Size bytes; it returns their hash. A wrong hash leaves
-// nothing behind. A transfer that stalls for stallTimeout, or averages below
-// minRate after that, is cut.
-func (d *DataPlane) write(w http.ResponseWriter, r *http.Request, k fileKey, f FileFrame, final string) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
+// partDir holds the partial writes in a receive root.
+const partDir = ".part"
+
+// write receives the body into a new file in rootDir and renames
+// it there once it is exactly f.Size bytes; it returns their hash. A wrong
+// hash leaves nothing behind. A transfer that stalls for stallTimeout, or
+// averages below minRate after that, is cut. All of it goes through
+// os.Root: the results folder is the user's, and a link in it must not lead
+// the write elsewhere.
+func (d *DataPlane) write(w http.ResponseWriter, r *http.Request, f FileFrame, rootDir, rel string) (string, error) {
+	if err := os.MkdirAll(rootDir, 0o700); err != nil { // removed while running
 		return "", err
 	}
-	part := final + ".part"
-	_ = os.Remove(part) // a crashed receive's; this key is not in flight
-	out, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if err := root.MkdirAll(filepath.Dir(rel), 0o700); err != nil {
+		return "", err
+	}
+	if err := root.MkdirAll(partDir, 0o700); err != nil {
+		return "", err
+	}
+	// Staged in a folder no thread's folder can be named (they never start
+	// with a dot), under a name only this file has.
+	part := filepath.Join(partDir, runDirName(f.ThreadID)+"-"+strconv.FormatInt(f.Seq, 10)+"-"+f.SHA256)
+	_ = root.Remove(part) // a crashed receive's; this key is not in flight
+	out, err := root.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", err
 	}
@@ -496,7 +693,7 @@ func (d *DataPlane) write(w http.ResponseWriter, r *http.Request, k fileKey, f F
 	defer func() {
 		out.Close()
 		if !kept {
-			_ = os.Remove(part)
+			_ = root.Remove(part)
 		}
 	}()
 	rc := http.NewResponseController(w)
@@ -532,13 +729,14 @@ func (d *DataPlane) write(w http.ResponseWriter, r *http.Request, k fileKey, f F
 		return "", fmt.Errorf("%d of %d bytes", n, f.Size)
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	if sum != k.sha {
+	if sum != f.SHA256 {
 		return sum, nil
 	}
 	if err := out.Sync(); err != nil {
 		return "", err
 	}
-	if err := os.Rename(part, final); err != nil {
+	_ = root.Remove(rel) // a link or a stale file there; never followed
+	if err := root.Rename(part, rel); err != nil {
 		return "", err
 	}
 	kept = true
@@ -562,8 +760,27 @@ func (d *DataPlane) push(ctx context.Context, f FileFrame) {
 		return
 	}
 	wait, firstMissing := pushRetryMin, time.Time{}
+	var pushed os.FileInfo
+	// done removes the copy this push read, not another one.
+	done := func() {
+		if pushed == nil {
+			return
+		}
+		paths := []string{d.spoolPath(f)}
+		if f.Result {
+			paths = d.resultCopies(f)
+		}
+		for _, p := range paths {
+			if cur, err := os.Stat(p); err == nil && os.SameFile(cur, pushed) {
+				_ = os.Remove(p)
+				return
+			}
+		}
+	}
 	for ctx.Err() == nil && time.Now().Before(f.ExpiresAt) {
-		status, err := d.pushOnce(ctx, f)
+		var status int
+		var err error
+		status, pushed, err = d.pushOnce(ctx, f)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			// The send may still be renaming its copy into place.
@@ -576,15 +793,15 @@ func (d *DataPlane) push(ctx context.Context, f FileFrame) {
 			}
 		case status == http.StatusOK:
 			log.Info("file pushed", "bytes", f.Size)
-			_ = os.Remove(d.spoolPath(k))
+			done()
 			return
 		case status == http.StatusForbidden:
 			log.Warn("the receiver refused this host: no deliver capability towards it in the tailnet policy")
-			_ = os.Remove(d.spoolPath(k))
+			done()
 			d.report(f, FileRefused)
 			return
 		case status == http.StatusUnprocessableEntity:
-			_ = os.Remove(d.spoolPath(k)) // the receiver reports it
+			done() // the receiver reports it
 			return
 		default:
 			log.Debug("push not taken; retrying", "status", status, "error", err, "retry_in", wait)
@@ -596,32 +813,34 @@ func (d *DataPlane) push(ctx context.Context, f FileFrame) {
 		wait = min(wait*2, pushRetryMax)
 	}
 	if ctx.Err() == nil {
-		_ = os.Remove(d.spoolPath(k))
+		done()
 	}
 }
 
 // pushOnce makes one PUT of f's spool copy; at most maxPushesOut at once.
-func (d *DataPlane) pushOnce(ctx context.Context, f FileFrame) (int, error) {
+// It returns the copy it read.
+func (d *DataPlane) pushOnce(ctx context.Context, f FileFrame) (int, os.FileInfo, error) {
 	select {
 	case d.pushSlots <- struct{}{}:
 	case <-ctx.Done():
-		return 0, ctx.Err()
+		return 0, nil, ctx.Err()
 	}
 	defer func() { <-d.pushSlots }()
-	in, err := os.Open(d.spoolPath(keyOf(f)))
+	in, err := os.Open(d.spoolPath(f))
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer in.Close()
-	if st, err := in.Stat(); err != nil || st.Size() != f.Size {
-		return 0, fmt.Errorf("spool copy is not %d bytes: %w", f.Size, fs.ErrNotExist)
+	st, err := in.Stat()
+	if err != nil || st.Size() != f.Size {
+		return 0, nil, fmt.Errorf("spool copy is not %d bytes: %w", f.Size, fs.ErrNotExist)
 	}
 	u := "http://" + f.ToAddr + "/v1/files/" + url.PathEscape(f.ThreadID) + "/" + strconv.FormatInt(f.Seq, 10) + "/" + f.SHA256
 	ctx, cancel := context.WithTimeout(ctx, stallTimeout+time.Duration(f.Size/minRate+1)*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, in)
 	if err != nil {
-		return 0, err
+		return 0, st, err
 	}
 	req.ContentLength = f.Size
 	if f.Size == 0 {
@@ -629,11 +848,11 @@ func (d *DataPlane) pushOnce(ctx context.Context, f FileFrame) (int, error) {
 	}
 	resp, err := pushClient.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, st, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	resp.Body.Close()
-	return resp.StatusCode, nil
+	return resp.StatusCode, st, nil
 }
 
 var pushClient = &http.Client{Transport: &http.Transport{
@@ -728,6 +947,179 @@ func hashIn(root *os.Root, name string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// outDir is where a run of thread leaves its result files, relative to its
+// directory: per thread, because hosts without --checkout share one
+// directory.
+func outDir(thread string) string {
+	return filepath.Join(filesDirName, "out", runDirName(thread))
+}
+
+// clearOut empties thread's out folder in runDir, through os.Root.
+func clearOut(runDir, thread string) error {
+	root, err := os.OpenRoot(runDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.RemoveAll(outDir(thread))
+}
+
+// SpoolResults copies the files a run of thread left in its out folder into
+// the spool and returns them for the result. It takes plain files only, in
+// name order, while they fit the limits; skipped says, for the summary,
+// which it left and why.
+//
+// The run controls its directory, so nothing there is followed: no part of
+// the out folder's path may be a link, each file must be a plain file with
+// one link (a hard link to a file elsewhere is not the run's own), and it is
+// opened without following links and checked to be the entry listed.
+func (d *DataPlane) SpoolResults(thread, runDir string) (files []peerdata.File, skipped []string) {
+	root, err := os.OpenRoot(runDir)
+	if err != nil {
+		return nil, nil
+	}
+	defer root.Close()
+	out, err := openOut(root, thread)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			skipped = append(skipped, outDir(thread)+" "+err.Error())
+		}
+		return nil, skipped
+	}
+	defer out.Close()
+	dir, err := out.Open(".")
+	if err != nil {
+		return nil, nil
+	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil || len(entries) == 0 {
+		return nil, nil
+	}
+	if d == nil || d.Spool == "" {
+		return nil, []string{"this host's listener has no spool"}
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	held, _ := dirSize(d.Spool)
+	var total int64
+	for _, e := range entries {
+		name := e.Name()
+		skip := func(why string) {
+			if len(skipped) < 20 {
+				skipped = append(skipped, strconv.Quote(name)+" "+why)
+			}
+		}
+		info, err := out.Lstat(name)
+		switch {
+		case err != nil || !info.Mode().IsRegular():
+			skip("is not a plain file")
+		case links(info) != 1:
+			skip("is a hard link")
+		case !peerdata.ValidFileName(name):
+			skip("has a name peer cannot send")
+		case len(files) == peerdata.MaxFiles:
+			skip("is past the 16 files a result may carry")
+		case info.Size() > peerdata.MaxFileSize:
+			skip("is over 32 MiB")
+		case total+info.Size() > peerdata.MaxFilesTotal:
+			skip("would pass the 64 MiB a result may carry")
+		case held+total+info.Size() > maxSpool:
+			skip("would pass this host's 256 MiB spool")
+		case slices.ContainsFunc(files, func(g peerdata.File) bool { return strings.EqualFold(g.Name, name) }):
+			skip("repeats another file's name")
+		default:
+			if _, low := lowOnMemory(info.Size()); low {
+				skip("would leave this host under 1 GiB of free memory")
+				continue
+			}
+			f, copyPath, err := d.spoolResult(out, name, info, thread)
+			switch {
+			case err != nil:
+				skip("could not be copied: " + err.Error())
+			case slices.ContainsFunc(files, func(g peerdata.File) bool { return g.SHA256 == f.SHA256 }):
+				skip("repeats another file's bytes")
+				_ = os.Remove(copyPath)
+			default:
+				files = append(files, f)
+				total += f.Size
+			}
+		}
+	}
+	return files, skipped
+}
+
+// openOut opens thread's out folder under root, refusing a link anywhere on
+// its path, and checks the folder opened is the one checked.
+func openOut(root *os.Root, thread string) (*os.Root, error) {
+	var last os.FileInfo
+	for _, p := range []string{filesDirName, filepath.Join(filesDirName, "out"), outDir(thread)} {
+		info, err := root.Lstat(p)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, errors.New("is not a plain folder")
+		}
+		last = info
+	}
+	out, err := root.OpenRoot(outDir(thread))
+	if err != nil {
+		return nil, err
+	}
+	if got, err := out.Stat("."); err != nil || !os.SameFile(got, last) {
+		out.Close()
+		return nil, errors.New("changed while it was opened")
+	}
+	return out, nil
+}
+
+// links is a file's hard link count (1 where the system does not say).
+func links(info os.FileInfo) uint64 {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Nlink)
+	}
+	return 1
+}
+
+// spoolResult copies name in out, the file listed as info, into thread's
+// spool folder as r-<sha256>.
+func (d *DataPlane) spoolResult(out *os.Root, name string, info os.FileInfo, thread string) (peerdata.File, string, error) {
+	in, err := out.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return peerdata.File{}, "", err
+	}
+	defer in.Close()
+	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() || !os.SameFile(st, info) {
+		return peerdata.File{}, "", errors.New("changed while it was copied")
+	}
+	dir := filepath.Join(d.Spool, runDirName(thread))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return peerdata.File{}, "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".copy-*")
+	if err != nil {
+		return peerdata.File{}, "", err
+	}
+	defer os.Remove(tmp.Name())
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(in, peerdata.MaxFileSize+1))
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	switch {
+	case err != nil:
+		return peerdata.File{}, "", err
+	case n > peerdata.MaxFileSize:
+		return peerdata.File{}, "", errors.New("over 32 MiB")
+	}
+	f := peerdata.File{Name: name, Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}
+	if err := os.Chmod(tmp.Name(), 0o400); err != nil {
+		return peerdata.File{}, "", err
+	}
+	dst := filepath.Join(dir, resultSpoolName(f.SHA256))
+	return f, dst, os.Rename(tmp.Name(), dst)
+}
+
 // removeTaken deletes thread's files from runDir, through os.Root as Take.
 func removeTaken(runDir, thread string) error {
 	root, err := os.OpenRoot(runDir)
@@ -754,30 +1146,66 @@ func (d *DataPlane) forget(thread string) {
 }
 
 // janitor deletes what outlived its use: spool copies past the queue
-// window, quarantined files past the thread's life, partial writes, and
-// announcements past their expiry.
+// window (result copies past their hour), quarantined and result files past
+// the thread's life, partial writes, empty folders, and announcements past
+// their expiry. Each root has its own rules: a result's name is the
+// sender's, so no name pattern applies there.
 func (d *DataPlane) janitor(now time.Time) {
-	prune := func(root string, maxAge time.Duration) {
-		if root == "" {
+	// Through os.Root: runs on this host can write the results folder, and a
+	// folder swapped for a link between the listing and the delete must not
+	// lead the delete outside it.
+	prune := func(dir string, maxAge time.Duration, short func(rel, name string) time.Duration) {
+		if dir == "" {
 			return
 		}
-		_ = filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
-			if err != nil || e.IsDir() {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return
+		}
+		defer root.Close()
+		var dirs []string
+		_ = fs.WalkDir(root.FS(), ".", func(rel string, e fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if e.IsDir() {
+				if rel != "." {
+					dirs = append(dirs, rel)
+				}
 				return nil
 			}
 			age := maxAge
-			if strings.HasSuffix(p, ".part") || strings.HasPrefix(e.Name(), ".copy-") {
-				age = partMaxAge
+			if a := short(filepath.FromSlash(rel), e.Name()); a > 0 {
+				age = a
 			}
-			if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > age {
-				_ = os.Remove(p)
-				_ = os.Remove(filepath.Dir(p)) // only when empty
+			if info, err := root.Lstat(rel); err == nil && now.Sub(info.ModTime()) > age {
+				_ = root.Remove(rel)
 			}
 			return nil
 		})
+		for _, rel := range slices.Backward(dirs) {
+			if info, err := root.Lstat(rel); err == nil && info.IsDir() && now.Sub(info.ModTime()) > partMaxAge {
+				_ = root.Remove(rel) // only when empty
+			}
+		}
 	}
-	prune(d.Spool, spoolMaxAge)
-	prune(d.Quarantine, quarantineMaxAge)
+	received := func(rel, _ string) time.Duration {
+		if strings.HasPrefix(rel, partDir+string(filepath.Separator)) {
+			return partMaxAge
+		}
+		return 0
+	}
+	prune(d.Spool, spoolMaxAge, func(_, name string) time.Duration {
+		switch {
+		case strings.HasPrefix(name, ".copy-"):
+			return partMaxAge
+		case strings.HasPrefix(name, "r-"):
+			return resultSpoolMaxAge
+		}
+		return 0
+	})
+	prune(d.Quarantine, quarantineMaxAge, received)
+	prune(d.Results, quarantineMaxAge, received)
 	d.mu.Lock()
 	for k, f := range d.expected {
 		if now.After(f.ExpiresAt) {

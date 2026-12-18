@@ -286,12 +286,168 @@ func TestSpoolAndPush(t *testing.T) {
 	d.start(t.Context())
 	f := FileFrame{ThreadID: "t9", Seq: 1, Name: files[0].Name, Size: files[0].Size, SHA256: files[0].SHA256,
 		ToAddr: strings.TrimPrefix(srv.URL, "http://"), ExpiresAt: time.Now().Add(time.Hour)}
-	status, err := d.pushOnce(t.Context(), f)
+	status, _, err := d.pushOnce(t.Context(), f)
 	if err != nil || status != http.StatusOK || !bytes.Equal(got, body) {
 		t.Fatalf("push = %d, %v, body %q", status, err, got)
 	}
 	cleanup()
-	if _, err := d.pushOnce(t.Context(), f); !os.IsNotExist(err) && !strings.Contains(err.Error(), "no such file") {
+	if _, _, err := d.pushOnce(t.Context(), f); !os.IsNotExist(err) && !strings.Contains(err.Error(), "no such file") {
 		t.Fatalf("push after cleanup: %v", err)
+	}
+}
+
+// A run's .peer/out files go into the spool for the result: plain files
+// only, within the limits; the starter's listener keeps what it receives
+// among its results, through os.Root.
+func TestResultFiles(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	runDir, spool := t.TempDir(), t.TempDir()
+	out := filepath.Join(runDir, outDir("t5"))
+	if err := os.MkdirAll(filepath.Join(out, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("result,1\n")
+	for name, b := range map[string][]byte{"b.csv": body, "a.txt": []byte("a\n"), "c.txt": body} {
+		if err := os.WriteFile(filepath.Join(out, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(out, "link")); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("not the run's\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(secret, filepath.Join(out, "hard")); err != nil {
+		t.Fatal(err)
+	}
+	d := &DataPlane{Spool: spool}
+	files, skipped := d.SpoolResults("t5", runDir)
+	if len(files) != 2 || files[0].Name != "a.txt" || files[1].Name != "b.csv" || files[1].SHA256 != sum(body) {
+		t.Fatalf("result files = %+v", files)
+	}
+	if len(skipped) != 4 { // c.txt repeats b.csv, hard is a hard link, link and sub are not plain files
+		t.Fatalf("skipped = %q", skipped)
+	}
+	if c := d.resultCopies(FileFrame{ThreadID: "t5", SHA256: sum(body), Result: true}); len(c) != 1 {
+		t.Fatalf("spool copies: %q", c)
+	}
+	if err := clearOut(runDir, "t5"); err != nil {
+		t.Fatal(err)
+	}
+	// An out folder that is a link (to the home folder, say) sends nothing.
+	if err := os.MkdirAll(filepath.Join(runDir, ".peer", "out"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(secret), out); err != nil {
+		t.Fatal(err)
+	}
+	if files, _ := d.SpoolResults("t5", runDir); len(files) != 0 {
+		t.Fatalf("sent through a linked out folder: %+v", files)
+	}
+	_ = os.Remove(out)
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("out folder kept: %v", err)
+	}
+
+	// The starter's side: received result files land in Results.
+	tn := &fakeTailnet{}
+	tn.set(whoisBody("homelab", peerdata.KindDeliver))
+	hub := &fakeHub{}
+	results := t.TempDir()
+	recv := &DataPlane{Client: hub.client(t), Results: results, WhoIsSocket: tn.socket(t)}
+	recv.start(ctx)
+	recv.setHost("devbox")
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /v1/files/{thread}/{seq}/{sha}", recv.receive)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	f := FileFrame{ThreadID: "t5", Seq: 2, Name: "b.csv", Size: int64(len(body)), SHA256: sum(body), From: "homelab",
+		FromAddr: "127.0.0.1", To: "devbox", ExpiresAt: time.Now().Add(time.Hour), Result: true}
+	recv.frame(f)
+	// A link a run left in the results folder does not lead the write away.
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(results, "t5")); err != nil {
+		t.Fatal(err)
+	}
+	put := func() int {
+		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/files/t5/2/"+f.SHA256, bytes.NewReader(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := put(); got == http.StatusOK {
+		t.Fatal("a result was written through a link")
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Fatalf("written outside the results folder: %v", entries)
+	}
+	_ = os.Remove(filepath.Join(results, "t5"))
+	if got := put(); got != http.StatusOK {
+		t.Fatalf("result push: %d", got)
+	}
+	hub.waitFor(t, FileReceived)
+	if got, _ := os.ReadFile(ResultPath(results, "t5", 2, "b.csv")); !bytes.Equal(got, body) {
+		t.Fatalf("result file = %q", got)
+	}
+	info := FileInfo{Name: "b.csv", Size: int64(len(body)), SHA256: sum(body), State: FileReceived}
+	dst := t.TempDir()
+	if p, ok, err := ResultFile(results, "t5", 2, info, dst); !ok || err != nil || p != filepath.Join(dst, "b.csv") {
+		t.Fatalf("ResultFile --out = %q %v %v", p, ok, err)
+	}
+	// Changed bytes are not the result, and are not copied.
+	if err := os.WriteFile(ResultPath(results, "t5", 2, "b.csv"), []byte("changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := ResultFile(results, "t5", 2, info, ""); ok {
+		t.Fatal("a changed result file passed")
+	}
+}
+
+// The janitor keeps each root's rules to itself and deletes nothing through
+// a link.
+func TestJanitor(t *testing.T) {
+	t.Parallel()
+	spool, results, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	now := time.Now()
+	old := now.Add(-3 * time.Hour)
+	write := func(p string, at time.Time) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(spool, "t", "r-1-aa"), old)              // a result copy past its two hours
+	write(filepath.Join(spool, "t", "1-aa"), old)                // a starter's copy within 25 h
+	write(filepath.Join(results, "t", "2", "r-report.txt"), old) // a result named like a copy
+	write(filepath.Join(results, ".part", "t-2-aa"), old)        // a partial write
+	write(filepath.Join(outside, "src", "main.go"), now.Add(-30*24*time.Hour))
+	if err := os.Symlink(outside, filepath.Join(results, "u")); err != nil {
+		t.Fatal(err)
+	}
+	d := &DataPlane{Spool: spool, Results: results}
+	d.janitor(now)
+	for p, want := range map[string]bool{
+		filepath.Join(spool, "t", "r-1-aa"):              false,
+		filepath.Join(spool, "t", "1-aa"):                true,
+		filepath.Join(results, "t", "2", "r-report.txt"): true,
+		filepath.Join(results, ".part", "t-2-aa"):        false,
+		filepath.Join(outside, "src", "main.go"):         true,
+	} {
+		if _, err := os.Stat(p); (err == nil) != want {
+			t.Errorf("%s kept = %v, want %v", p, err == nil, want)
+		}
 	}
 }

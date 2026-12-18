@@ -3,7 +3,7 @@ title: The hub stays the control plane; hosts push data to each other over the t
 date: 2026-12-17
 module: internal/peer, internal/peerclient, cmd/peer
 tags: [peer, tailscale, files, data-plane, design]
-status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; threads designed 2026-12-18 in docs/threads.md; phase 0 built 2026-12-18, phase 1 built 2026-12-18 ("Phase 1 as built"); open points at the end
+status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; threads designed 2026-12-18 in docs/threads.md; phase 0 built 2026-12-18, phases 1 and 2 built 2026-12-18 ("Phase 1 as built", "Phase 2 as built"); open points at the end
 ---
 
 # The hub stays the control plane; hosts push data to each other
@@ -617,6 +617,48 @@ plan left open:
 - **Firewalls.** homelab's `inet homelab_host` input chain accepts all of
   `tailscale0`, and devbox's `INPUT` policy is accept, so neither needed a
   change.
+
+## Phase 2 as built
+
+Built 2026-12-18, on top of phase 1. Where it differs from the plan:
+
+- **Where a run leaves files**: `.peer/out/<thread>/` in its directory
+  (the envelope names it), not `.peer/out/`, because hosts without
+  `--checkout` share one run directory. The listener empties it when a new
+  turn starts (not on a resume after a park) and after it has taken the
+  files. It takes plain files only, in name order, while they fit 16 files,
+  32 MiB each, 64 MiB in all and the spool; the result's summary names what
+  it left and why. The run controls that folder, so the listener follows
+  nothing there: no link on the folder's path, no hard link (a file with
+  more than one name is not the run's own), each file opened without
+  following links and checked to be the one listed. Otherwise a link to the
+  home folder would send files the run never read past the gate.
+- **Who receives results.** Every listener except the HA add-on's (phase 3)
+  opens the data port and says `results` in its hello; one that runs
+  requests also says `files`. The hub records a result's files `pending`
+  when the starter's listener says `results`, else `failed` at once, and
+  tells the target to drop its copies. The text result is delivered either
+  way.
+- **Where they land**: `$XDG_DATA_HOME/peer/results/<thread>/<seq>/<name>`,
+  else `~/.local/share/peer/results/…`, written through `os.Root`. `peer
+  wait` (and `send request --wait`, `reply --wait`) waits for the last
+  target message's files, prints their paths, and with `--out DIR` copies
+  them there; both check each file against its SHA-256 first and read the
+  results folder through `os.Root`, as the janitor deletes through it. `peer show` prints the path of each one on this host. A partial
+  write is staged in `.part/` of the folder, never beside the file. The
+  janitor deletes them after 7 days and an hour. `peer wait` stops waiting
+  for a file once its hour is over.
+- **Spool names.** A result file is copied before the hub numbers its
+  message, so its spool copy is `<thread>/r-<unique>-<sha256>`: each turn's
+  copy has its own name, a push reads any copy with the hash and removes
+  the one it read (`os.SameFile`), so two turns that send the same bytes
+  each keep one. The HA add-on sets `PEER_SPOOL_DIR=/data/peer/spool`, so its copies
+  are on disk, not in a container tmpfs; it copies instead of pushing from
+  the run's folder.
+- **Expiry.** A result file is offered for an hour after the result; the
+  thread's end does not drop it (a child thread closes with its result).
+- **Not built**: `peer reply --file` (a starter's later messages carry
+  text only).
 
 ## Related
 

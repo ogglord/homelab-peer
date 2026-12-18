@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ogglord/homelab-peer/internal/hemma"
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 )
 
 // RequestState is where a thread is in its lifecycle. Open states are
@@ -268,6 +269,7 @@ type ResultSpec struct {
 	Summary            string
 	SpentUSD           float64
 	UsedSeconds        int64
+	Files              []peerdata.File
 	Now                time.Time
 }
 
@@ -641,6 +643,8 @@ type ResultIn struct {
 	Summary      string
 	SpentUSD     float64
 	UsedSeconds  int64
+	// Files are the run's result files for the starter (phase 2).
+	Files []peerdata.File
 }
 
 // PostResult finishes c's running turn. A result for a thread that is no
@@ -665,9 +669,12 @@ func (s *Service) PostResult(ctx context.Context, c Caller, in ResultIn) (Reques
 	if err := validUsage(in.SpentUSD, in.UsedSeconds); err != nil {
 		return Request{}, false, err
 	}
+	if err := peerdata.CheckFiles(in.Files); err != nil {
+		return Request{}, false, invalid(err.Error())
+	}
 	return s.transitionResult(ctx, ResultSpec{
 		ID: in.ID, Host: c.Host, Instance: in.Instance, Attempt: in.Attempt, Outcome: in.Outcome, Reason: in.Reason,
-		Summary: in.Summary, SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds, Now: s.now(),
+		Summary: in.Summary, SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds, Files: in.Files, Now: s.now(),
 	})
 }
 

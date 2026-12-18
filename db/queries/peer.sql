@@ -337,8 +337,8 @@ GROUP BY thread_id;
 -- message carries; the bytes go from host to host.
 
 -- name: InsertPeerFile :exec
-INSERT INTO peer_files (thread_id, seq, name, size, sha256, from_host, to_host, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+INSERT INTO peer_files (thread_id, seq, name, size, sha256, from_host, to_host, state, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: ListThreadFiles :many
 SELECT * FROM peer_files WHERE thread_id = ? ORDER BY seq, name;
@@ -354,14 +354,18 @@ WHERE thread_id = sqlc.arg(thread_id) AND seq = sqlc.arg(seq) AND sha256 = sqlc.
 -- name: CountUnreceivedPeerFiles :one
 SELECT COUNT(*) FROM peer_files WHERE thread_id = ? AND state <> 'received';
 
--- The pending files host pushes or receives, of threads still receiving
--- them, with the turn's deadline.
+-- The pending files host pushes or receives: a starter's files while their
+-- turn is receiving (until its deadline), and the target's result files
+-- posted after result_cutoff (for an hour).
 -- name: ListOpenPeerFilesForHost :many
-SELECT f.thread_id, f.seq, f.name, f.size, f.sha256, f.from_host, f.to_host, r.deadline_at
+SELECT f.thread_id, f.seq, f.name, f.size, f.sha256, f.from_host, f.to_host, f.created_at, r.deadline_at,
+       CAST(f.from_host = r.target AS INTEGER) AS result
 FROM peer_files f JOIN peer_requests r ON r.id = f.thread_id
-WHERE r.state = 'receiving' AND f.state = 'pending'
+WHERE f.state = 'pending'
   AND (f.from_host = sqlc.arg(host) OR f.to_host = sqlc.arg(host))
-ORDER BY r.created_at, f.thread_id, f.seq, f.name;
+  AND ((f.from_host = r.sender AND r.state = 'receiving')
+    OR (f.from_host = r.target AND f.created_at > sqlc.arg(result_cutoff)))
+ORDER BY f.created_at, f.thread_id, f.seq, f.name;
 
 -- receiving -> waiting once every file is in. Keeps deadline_at: the files
 -- and the queue share one 24 h window.

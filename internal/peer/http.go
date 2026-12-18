@@ -375,7 +375,7 @@ func (s *Service) httpResult(r *http.Request, c Caller) (any, error) {
 	}
 	req, discarded, err := s.PostResult(r.Context(), c, ResultIn{
 		ID: b.RequestID, Instance: b.Instance, Attempt: b.Attempt, Outcome: b.Outcome,
-		Reason: b.Reason, Summary: b.Summary, SpentUSD: b.SpentUSD, UsedSeconds: b.UsedSeconds,
+		Reason: b.Reason, Summary: b.Summary, SpentUSD: b.SpentUSD, UsedSeconds: b.UsedSeconds, Files: b.Files,
 	})
 	if err != nil {
 		return nil, err

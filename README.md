@@ -117,7 +117,10 @@ target's listener on `tcp:7791` of its tailnet address, which accepts only
 what the hub announced, from the host the tailnet names, with the `deliver`
 capability the tailnet policy grants towards it
 (`docs/p2p-data-plane.md`). A listener receives when it runs requests
-(`--claude`); the run finds the files under `.peer/in/<id>/1/`.
+(`--claude`); the run finds the files under `.peer/in/<id>/1/`. A run can
+send files back the same way: what it leaves in `.peer/out/<id>/` goes to
+the starter's listener, under `~/.local/share/peer/results/<id>/<seq>/`, and
+`peer wait --out DIR` copies them.
 
 ## The page
 

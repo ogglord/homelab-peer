@@ -314,7 +314,12 @@ type FileFrame struct {
 	ToAddr    string    `json:"to_addr,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Drop      bool      `json:"drop,omitempty"`
+	Result    bool      `json:"result,omitempty"` // a target's result file, for the starter
 }
+
+// FilePending is a file not yet received (FileInfo.State); a file then
+// becomes received, or failed.
+const FilePending = "pending"
 
 // File report states (ReportFile).
 const (
@@ -481,6 +486,8 @@ type ResultPost struct {
 	Summary     string  `json:"summary,omitempty"`
 	SpentUSD    float64 `json:"spent_usd"`
 	UsedSeconds int64   `json:"used_seconds"`
+	// Files are the run's result files, copied into the spool.
+	Files []peerdata.File `json:"files,omitempty"`
 }
 
 type ResultAck struct {
