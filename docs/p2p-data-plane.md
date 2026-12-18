@@ -3,7 +3,7 @@ title: The hub stays the control plane; hosts push data to each other over the t
 date: 2026-12-17
 module: internal/peer, internal/peerclient, cmd/peer
 tags: [peer, tailscale, files, data-plane, design]
-status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; nothing built; open points at the end
+status: design agreed with the owner 2026-12-17 and revised the same day to match docs/scope.md; threads designed 2026-12-18 in docs/threads.md; nothing built; open points at the end
 ---
 
 # The hub stays the control plane; hosts push data to each other
@@ -29,9 +29,11 @@ come from that talk:
   host to host.
 - **Threads come first, before phase 1.** A request becomes a thread with
   messages both ways. Files then belong to a *message in a thread*, not only
-  to a request or a result. Threads need their own design. Until it exists,
-  read "a request with files" below as the thread's first message, and "a
-  result with files" as a reply.
+  to a request or a result. Threads have their own design,
+  `docs/threads.md` (2026-12-18). Read "a request with files" below as a
+  starter's message in a thread, and "a result with files" as the target's
+  message for a turn. Section 3 of `docs/threads.md` lists what that
+  changes here.
 - **Home Assistant receives files through the Hemma Agent add-on's own
   Tailscale node** (`hemma-agent`, `tag:hemma-agent-ssh`), not through host
   networking. This was tested on 2026-12-17 (section 3). It replaces the
@@ -129,10 +131,11 @@ answer (`data_addr`).
 
 | Method and path | Who may call | What |
 | --- | --- | --- |
-| `PUT /v1/files/<request id>/<sha256>` | a caller with `deliver` whose push the hub announced to this host | the file; `Content-Length` must equal the announced size |
+| `PUT /v1/files/<thread id>/<seq>/<sha256>` | a caller with `deliver` whose push the hub announced to this host | the file; `Content-Length` must equal the announced size |
 
 There is nothing else on the port: no reads, no listing, no names in paths, no
-directories. A file is addressed by (request id, sha256) only.
+directories. A file is addressed by (thread id, message seq, sha256) only
+(`docs/threads.md`, section 3).
 
 ### How the receiver checks the pusher
 
@@ -213,11 +216,12 @@ A whole-request approval (`hemma-approval-v2`) does not change in this plan.
 Its content hash covers the request's id, sender, host and text, not its
 files. This now matters. The whole-request choice is offered only for requests
 from `homeassistant`, and Home Assistant starts requests today and will send
-files with them (`docs/scope.md`). The owner also wants one tap to cover a
-whole thread. So the thread design must decide whether a message's files go
-into the signed hash, and what a later message in a granted thread shows on
-the phone. That is an open point at the end of this page. Until it is
-decided, the hub refuses files in a request from `homeassistant`.
+files with them (`docs/scope.md`). **Decided (owner, 2026-12-18,
+`docs/threads.md`):** a message's files are shown on the phone, not signed,
+and the whole-thread approval's hash (`hemma-thread-v1`) covers the
+starter's message texts only. A later message in a granted thread shows on
+the page and on the phone's thread screen, with no new tap. So the hub takes
+files in Home Assistant's threads once threads ship.
 
 ### A result with files
 
@@ -402,8 +406,9 @@ So on the box:
 - **The data address** that senders dial is `hemma-agent`'s (`100.94.35.9`),
   not the box's. The hub sees the box's listener as `tag:ha-agent` at the
   box's address, so it cannot learn this address from its own connection.
-  The box's listener reports it in its hello (`data_addr`, from `peer.json`
-  or read from its own `tailscaled`). A wrong address does little harm: a
+  The box's listener reports it in its hello (`data_addr`), read from the
+  add-on's own `tailscaled` (owner, 2026-12-18, `docs/threads.md` section 5).
+  Nothing is set on the hub. A wrong address does little harm: a
   pusher dials only the address the hub gave, the tailnet guarantees that
   address belongs to one node, and a node that has no announcement for the
   push refuses it.
@@ -484,16 +489,17 @@ identity answer) before it sends a file, and refuses clearly if the hub is
 old.
 
 **Changed 2026-12-17 (`docs/scope.md`):** threads come first, before phase 1,
-with their own design. Phase 4 (live output) is cut. Phase 3 now uses the
+with their own design (`docs/threads.md`, agreed 2026-12-18). Phase 4 (live
+output) is cut. Phase 3 now uses the
 Hemma Agent add-on's own Tailscale node and is smaller. The owner has also
 asked to hold all building until the Ponytail simplification audit of the
 code is done.
 
 | Phase | What | Works with old parts because | Effort | Risk |
 | --- | --- | --- | --- | --- |
-| **Threads (new, first)** | A request becomes a thread with messages both ways, read receipts, and one tap that may cover the whole thread until the sender closes it or it reaches a maximum age. Its own design and doc. | Not designed yet. | Not estimated | Not assessed |
+| **Threads (first)**, `docs/threads.md` | A request becomes a thread: messages both ways between the starter and the target, each turn resuming the target's Claude session; `peer reply`, `peer close`; read receipts both ways; at most 7 days, 100 messages, and one 10 USD / 2 h allowance for the whole thread; a deny stops one run, not the thread. One tap (`hemma-approval-v2`, `scope=thread`, content `hemma-thread-v1` over the starter's messages) covers the whole thread, later messages included, until it closes. Also the Hemma hub, the add-on's `peer` and skill, and the Hemma app's approval screen. Migration `002_threads.sql`. | An old CLI's thread closes after its first answer. The hub sends a second turn only to a listener that says `threads`. An old Hemma hub or app offers the step, or `request` on a one-message thread, covering that turn only. | 6-9 days with review (homelab-peer about 5-7, Hemma hub and app about 2) | Medium: session resume over days, and a grant that now covers messages the owner did not read |
 | **0. Discovery** | The hub returns each host's tailnet address in the hello answer and stores what each listener says it can do (`receive`, `features`, data port). `peer hosts` and the page show it. `peer doctor` checks that WhoIs works locally and that the data port answers on the tailnet address. No data moves. | New fields only. Old listeners say nothing and count as "cannot receive". | 1-2 days | Low |
-| **1. Files with requests** (devbox, homelab, MacBook sending; with threads: files on a thread's messages) | `peer send --file`, the spool, the `peer_files` table (the next numbered step after `db/migrations/001_whole_request.sql`), the `receiving` state, announce and release events, the data port with WhoIs and `deliver`, push with retries, hash check and quarantine, deletion and expiry, and files on the page. Also policy diff part 1 and homelab's firewall. | The hub refuses a send with files to a target that has not said `files`, and names the host to update. An old target never sees files or `receiving`. | 5-7 days | Medium: the first inbound port on the hosts, and it accepts writes |
+| **1. Files with requests** (devbox, homelab, MacBook sending; with threads: files on a starter's messages) | `peer send --file`, the spool, the `peer_files` table (the next numbered step after `db/migrations/001_whole_request.sql`), the `receiving` state, announce and release events, the data port with WhoIs and `deliver`, push with retries, hash check and quarantine, deletion and expiry, and files on the page. Also policy diff part 1 and homelab's firewall. | The hub refuses a send with files to a target that has not said `files`, and names the host to update. An old target never sees files or `receiving`. | 5-7 days | Medium: the first inbound port on the hosts, and it accepts writes |
 | **2. Result files** (every target, the HA box included) | `.peer/out/` in the run, `files` in the result, the push to the requester's listener, `peer wait`/`peer show`/`--out`, and the new `peer` in the Hemma Agent add-on. Also policy diff part 2, and the MacBook's listener. | An old requester gets no announcement, so the target keeps the files until expiry and the requester gets the text, as today. | 3-4 days | Low-medium: reuses phase 1's push |
 | **3. The HA box receives** (changed 2026-12-17) | peer in the Hemma Agent add-on binds `127.0.0.1:7791`, calls WhoIs on the add-on's own `tailscaled` with the full `ip:port`, and reports `hemma-agent`'s address as its data address. Also policy diff part 3 (`dst` `tag:hemma-agent-ssh`). No network change to the add-on. | Until it ships, the box says it cannot receive, and the hub refuses files to it plainly. | 1-2 days, peer only (a new `peer` build in the add-on) | Low-medium: a new inbound port on the add-on's own node, which is also its SSH node |
 
@@ -556,14 +562,11 @@ owner's console and phone steps.
 
 These came up when the plan was matched to `docs/scope.md` (2026-12-17):
 
-- **Threads.** They need their own design before phase 1, including how one
-  tap covers a whole thread, and the thread's maximum age.
-- **Home Assistant's files and the signed hash.** Do a message's files go
-  into the content hash the phone signs (section 1)? Until then, the hub
-  refuses files in requests from `homeassistant`.
-- **Where the box's data address comes from.** Either the box's listener
-  reports it (from `peer.json` or its own `tailscaled`), or it is set on the
-  hub (section 3).
+- **Threads.** Decided 2026-12-18: `docs/threads.md`.
+- **Home Assistant's files and the signed hash.** Decided 2026-12-18: shown,
+  not signed (section 1, `docs/threads.md`).
+- **Where the box's data address comes from.** Decided 2026-12-18: the box's
+  listener reports it, read from the add-on's own `tailscaled` (section 3).
 - **Home Assistant's grant.** `docs/peer-hub-tailnet-identity.md` shows
   `homeassistant` with `result` and `status` only, but Home Assistant starts
   requests today. Check the live grant.
