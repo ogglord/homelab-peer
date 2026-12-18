@@ -46,6 +46,16 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// WithdrawReason says why a parked approval prompt was withdrawn without a
+// decision.
+type WithdrawReason string
+
+const (
+	WithdrawExpired        WithdrawReason = "expired"
+	WithdrawCancelled      WithdrawReason = "cancelled"
+	WithdrawApproverChange WithdrawReason = "approver_changed"
+)
+
 // Prompter delivers approval prompts. The hub calls it outside any
 // transaction; a nil Prompter (the default) delivers nothing and parked
 // requests wait on the dashboard.
@@ -55,9 +65,10 @@ type Prompter interface {
 	// leaves the round unprompted; the sweep calls it again every SweepEvery.
 	// Delivery must be idempotent per request, round and fingerprint.
 	SendPrompt(ctx context.Context, r Request) (promptID string, err error)
-	// Withdraw reports that parked request r left parked without a decision
-	// (it expired). r is the row as it was parked, with its PromptID.
-	Withdraw(ctx context.Context, r Request)
+	// Withdraw reports that parked request r left parked without a decision,
+	// with why (expired, cancelled or approver changed). r carries the
+	// round's PromptID.
+	Withdraw(ctx context.Context, r Request, reason WithdrawReason)
 }
 
 // SetPrompter makes parks send approval prompts.
@@ -98,14 +109,14 @@ func (r DecisionRefused) Error() string { return "peer: decision refused: " + st
 type DecideSpec struct {
 	Decision
 	Now time.Time
-	// ApprovedExpiresAt is an approved request's expiry.
-	ApprovedExpiresAt time.Time
+	// ApprovedDeadlineAt is an approved request's deadline.
+	ApprovedDeadlineAt time.Time
 }
 
 // ApplyDecision applies a decision whose signature the caller has verified
 // against the enrolled approver key. It holds only while the request is
 // parked at d.Round with d.Fingerprint, before the decision's and the park's
-// expiry; otherwise it returns a DecisionRefused and changes nothing.
+// deadline; otherwise it returns a DecisionRefused and changes nothing.
 //
 // Approve moves parked to approved: a step park's step hash is the one call
 // the next run may make, and a limit park raises the allowance by
@@ -122,25 +133,15 @@ func (s *Service) ApplyDecision(ctx context.Context, d Decision) (Request, error
 	default:
 		return Request{}, RefusedScope
 	}
-	var r Request
-	err := s.publishing(func() (*Message, error) {
-		now := s.now()
-		if !now.Before(d.ExpiresAt) {
-			return nil, RefusedExpired
-		}
-		var m *Message
-		var err error
-		r, m, err = s.st.DecideRequest(ctx, DecideSpec{Decision: d, Now: now, ApprovedExpiresAt: now.Add(QueueTTL)})
-		return m, err
-	})
+	now := s.now()
+	if !now.Before(d.ExpiresAt) {
+		return Request{}, RefusedExpired
+	}
+	r, err := s.transitionDecide(ctx, DecideSpec{Decision: d, Now: now, ApprovedDeadlineAt: now.Add(QueueTTL)})
 	if err != nil {
 		return Request{}, err
 	}
 	s.log.Info("peer request decided", "request_id", r.ID, "approve", d.Approve, "scope", d.Scope, "round", d.Round, "kind", r.ParkKind)
-	s.changed(r.ID)
-	if r.State == ReqApproved {
-		s.pushQueued(ctx, r.Target)
-	}
 	return r, nil
 }
 
@@ -173,10 +174,10 @@ func (s *Service) prompt(ctx context.Context, r Request) {
 	}
 }
 
-// withdraw reports that r, parked, expired without a decision.
-func (s *Service) withdraw(ctx context.Context, r Request) {
+// withdraw reports that r left parked without a decision.
+func (s *Service) withdraw(ctx context.Context, r Request, reason WithdrawReason) {
 	if s.prompter != nil {
-		s.prompter.Withdraw(ctx, r)
+		s.prompter.Withdraw(ctx, r, reason)
 	}
 }
 

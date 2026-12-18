@@ -16,7 +16,7 @@ func parkedStep() peer.Request {
 		ID: "req_1", Sender: "macbook", Target: "homeassistant", Text: "Create a Mosquitto user for Frigate.",
 		State: peer.ReqParked, ApprovalCycles: 2, Tool: "Bash", Step: "ha auth create --username frigate",
 		ParkKind: peer.ParkStep, Fingerprint: fp, ParkReason: "creates a login\non the   broker",
-		ExpiresAt: time.Unix(1762878600, 0),
+		DeadlineAt: time.Unix(1762878600, 0),
 	}
 }
 
@@ -102,10 +102,30 @@ func TestWithdraw(t *testing.T) {
 	t.Parallel()
 	p, hh, _, _ := newPrompter(t)
 	r := parkedStep()
-	p.Withdraw(context.Background(), r) // never prompted: nothing to withdraw
+	p.Withdraw(context.Background(), r, peer.WithdrawExpired) // never prompted: nothing to withdraw
 	r.PromptID = "ap_9"
-	p.Withdraw(context.Background(), r)
-	if got := hh.stateCalls(); len(got) != 1 || got[0] != (stateCall{"ap_9", "withdrawn", noteExpired}) {
-		t.Fatalf("states = %+v", got)
+	for _, tc := range []struct {
+		reason peer.WithdrawReason
+		note   string
+	}{
+		{peer.WithdrawExpired, noteExpired},
+		{peer.WithdrawCancelled, noteCancelled},
+		{peer.WithdrawApproverChange, noteApproverChange},
+	} {
+		p.Withdraw(context.Background(), r, tc.reason)
+	}
+	want := []stateCall{
+		{"ap_9", "withdrawn", noteExpired},
+		{"ap_9", "withdrawn", noteCancelled},
+		{"ap_9", "withdrawn", noteApproverChange},
+	}
+	got := hh.stateCalls()
+	if len(got) != len(want) {
+		t.Fatalf("states = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("state[%d] = %+v, want %+v", i, got[i], want[i])
+		}
 	}
 }

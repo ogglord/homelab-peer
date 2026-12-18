@@ -42,16 +42,30 @@ func (s *syncBuffer) Bytes() []byte {
 
 func newHub(t *testing.T) *hub {
 	t.Helper()
+	st, err := store.OpenMemory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return wrapHub(st, "")
+}
+
+func newDiskHub(t *testing.T) *hub {
+	t.Helper()
 	p := filepath.Join(t.TempDir(), "peer.db")
 	st, err := store.Open(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	return wrapHub(st, p)
+}
+
+func wrapHub(st *store.Store, dbPath string) *hub {
 	logs := &syncBuffer{}
 	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	svc := New(Config{Hostname: "homelab-hub", Heartbeat: time.Hour, EnrolURL: "https://peer.example" + ApproverPath}, st, log)
-	return &hub{svc: svc, st: st, dbPath: p, logs: logs}
+	return &hub{svc: svc, st: st, dbPath: dbPath, logs: logs}
 }
 
 func (h *hub) log() *slog.Logger { return slog.New(slog.NewJSONHandler(h.logs, nil)) }

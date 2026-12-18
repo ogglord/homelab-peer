@@ -312,7 +312,7 @@ func TestWireMembers(t *testing.T) {
 		"PeerRequest": {requestOut(Request{ID: "r"}), "allowance_seconds,allowance_usd,approval_cycles,attempt,claimed_at,created_at,delivered_at," +
 			"expires_at,fingerprint,id,instance,notified_at,parent_id,park_kind,park_reason,prompt_id,reason," +
 			"sender,spent_usd,state,step,step_hash,summary,target,text,tool,updated_at,used_seconds"},
-		"PeerRequestFrame": {frameOut(Request{ID: "r", ExpiresAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,sender,state,step_hash,target,text"},
+		"PeerRequestFrame": {frameOut(Request{ID: "r", DeadlineAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,sender,state,step_hash,target,text"},
 		"PeerMessage":      {messageOut(Message{ID: "m"}), "body,created_at,delivered,id,kind,phase,read,request_id,sender,seq,target"},
 		"PeerIdentity":     {identityOut(homelab, nil), "cancel,host,kinds,node"},
 		"PeerSendResult":   {sendResultJSON{}, "id,kind,outcome,replayed"},

@@ -142,7 +142,7 @@ func (s *Service) RevokeApprover(ctx context.Context) error {
 // phone enrolled then, if any.
 func (s *Service) rerounded(ctx context.Context, parked []Request) {
 	for _, r := range parked {
-		s.withdraw(ctx, r)
+		s.withdraw(ctx, r, WithdrawApproverChange)
 		s.changed(r.ID)
 	}
 }

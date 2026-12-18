@@ -10,7 +10,13 @@ import (
 	"github.com/ogglord/homelab-peer/internal/store"
 )
 
+// dbStore is the SQL and row-mapping layer over store.Store. Domain rules and
+// transition guards live in lifecycle.go.
 type dbStore struct{ s *store.Store }
+
+func (d dbStore) tx(ctx context.Context, fn func(*store.Queries) error) error {
+	return d.s.Tx(ctx, fn)
+}
 
 func (d dbStore) Hello(ctx context.Context, host, instance string, startedAt, now time.Time) (bool, error) {
 	n, err := d.s.Queries().PeerHello(ctx, store.PeerHelloParams{
@@ -20,7 +26,11 @@ func (d dbStore) Hello(ctx context.Context, host, instance string, startedAt, no
 }
 
 func (d dbStore) Host(ctx context.Context, name string) (Host, bool, error) {
-	h, err := d.s.Queries().GetPeerHost(ctx, name)
+	return getHost(ctx, d.s.Queries(), name)
+}
+
+func getHost(ctx context.Context, q *store.Queries, name string) (Host, bool, error) {
+	h, err := q.GetPeerHost(ctx, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Host{}, false, nil
 	}
@@ -150,7 +160,7 @@ func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Reque
 		now := r.CreatedAt.UnixMilli()
 		if err := q.InsertPeerRequest(ctx, store.InsertPeerRequestParams{
 			ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
-			State: string(r.State), ExpiresAt: msp(r.ExpiresAt), ParentID: optional(r.ParentID),
+			State: string(r.State), DeadlineAt: msp(r.DeadlineAt), ParentID: optional(r.ParentID),
 			CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			return err
@@ -189,241 +199,81 @@ func (d dbStore) RequestByToken(ctx context.Context, tokenHash string) (Request,
 	return requestFrom(row), true, nil
 }
 
-func (d dbStore) PushableRequests(ctx context.Context, target string) ([]Request, error) {
-	rows, err := d.s.Queries().ListPushablePeerRequests(ctx, target)
+func (d dbStore) PushableRequests(ctx context.Context, target string, states []RequestState) ([]Request, error) {
+	rows, err := d.s.Queries().ListPushablePeerRequests(ctx, store.ListPushablePeerRequestsParams{
+		Target: target, FromStates: statesJSON(states),
+	})
 	return requestsFrom(rows), err
 }
 
-func (d dbStore) MarkDelivered(ctx context.Context, id string, attempt int64, now time.Time) (bool, error) {
+func (d dbStore) MarkDelivered(ctx context.Context, id string, attempt int64, from []RequestState, now time.Time) (bool, error) {
 	n, err := d.s.Queries().MarkPeerRequestDelivered(ctx, store.MarkPeerRequestDeliveredParams{
-		Now: msp(now), ID: id, Attempt: attempt,
+		Now: msp(now), ID: id, Attempt: attempt, FromStates: statesJSON(from),
 	})
 	return n > 0, err
 }
 
-func (d dbStore) Requeue(ctx context.Context, target string, deliveredBefore, now time.Time) ([]string, error) {
-	return requeueTx(ctx, d.s.Queries(), target, deliveredBefore, now)
+func (d dbStore) Requeue(ctx context.Context, target string, from []RequestState, deliveredBefore, now time.Time) ([]string, error) {
+	return requeueRowsTx(ctx, d.s.Queries(), from, target, deliveredBefore, now)
 }
 
-func requeueTx(ctx context.Context, q *store.Queries, target string, deliveredBefore, now time.Time) ([]string, error) {
+func requeueRowsTx(ctx context.Context, q *store.Queries, from []RequestState, target string, deliveredBefore, now time.Time) ([]string, error) {
 	return q.RequeuePeerRequests(ctx, store.RequeuePeerRequestsParams{
-		Now: now.UnixMilli(), DeliveredBefore: msp(deliveredBefore), Target: optional(target),
+		Now: now.UnixMilli(), FromStates: statesJSON(from), DeliveredBefore: msp(deliveredBefore), Target: optional(target),
 	})
 }
 
-func (d dbStore) ClaimRequest(ctx context.Context, c ClaimSpec) (Request, error) {
-	var out Request
-	var refused error
-	err := d.s.Tx(ctx, func(q *store.Queries) error {
-		refused = nil
-		r, ok, err := getRequest(ctx, q, c.ID)
-		switch {
-		case err != nil:
-			return err
-		case !ok:
-			refused = ErrUnknownRequest
-			return nil
-		case r.Target != c.Host:
-			refused = ErrNotPermitted
-			return nil
-		}
-		h, err := q.GetPeerHost(ctx, c.Host)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			refused = ErrHelloRequired
-			return nil
-		case err != nil:
-			return err
-		case h.Instance != c.Instance:
-			refused = ErrSuperseded
-			return nil
-		}
-		expires := c.Now.Add(time.Duration(r.RemainingSeconds())*time.Second + c.Grace)
-		n, err := q.ClaimPeerRequest(ctx, store.ClaimPeerRequestParams{
-			Instance: &c.Instance, TokenHash: &c.TokenHash, Now: msp(c.Now), ExpiresAt: msp(expires),
-			ID: c.ID, Target: c.Host, Attempt: c.Attempt,
-		})
-		if err != nil {
-			return err
-		}
-		if n == 1 {
-			out, _, err = getRequest(ctx, q, c.ID)
-			return err
-		}
-		if !r.State.claimable() || r.Attempt != c.Attempt {
-			refused = ErrNotClaimable
-			return nil
-		}
-		// Claimable but the host has a running request: back to the queue,
-		// pushed again when that run ends.
-		refused = ErrBusy
-		_, err = requeueTx(ctx, q, c.Host, c.Now, c.Now)
-		return err
+func claimRowTx(ctx context.Context, q *store.Queries, from []RequestState, c ClaimSpec, deadline time.Time) (bool, error) {
+	n, err := q.ClaimPeerRequest(ctx, store.ClaimPeerRequestParams{
+		Instance: &c.Instance, TokenHash: &c.TokenHash, Now: msp(c.Now), DeadlineAt: msp(deadline),
+		ID: c.ID, Target: c.Host, Attempt: c.Attempt, FromStates: statesJSON(from),
 	})
-	if err != nil {
-		return Request{}, err
-	}
-	return out, refused
+	return n == 1, err
 }
 
-func (d dbStore) ParkRequest(ctx context.Context, p ParkSpec) (Request, bool, error) {
-	var out Request
-	var refused error
-	var usageOnly bool
-	err := d.s.Tx(ctx, func(q *store.Queries) error {
-		refused, usageOnly = nil, false
-		r, err := runCheck(ctx, q, p.ID, p.Host, p.Attempt, p.Instance)
-		if errors.Is(err, ErrNotRunning) && r.State == ReqParked && r.Attempt == p.Attempt &&
-			r.Instance == p.Instance && r.TokenHash == p.TokenHash {
-			// The run's hook parked it; this is the listener's report with
-			// the run's cost, which the hook could not know.
-			if err := q.AddPeerRequestUsage(ctx, store.AddPeerRequestUsageParams{
-				SpentUsd: p.SpentUSD, UsedSeconds: p.UsedSeconds, ID: p.ID,
-			}); err != nil {
-				return err
-			}
-			usageOnly = true
-			out, _, err = getRequest(ctx, q, p.ID)
-			return err
-		}
-		if err != nil {
-			refused = err
-			if !isDomain(err) {
-				return err
-			}
-			return nil
-		}
-		if r.TokenHash != p.TokenHash {
-			refused = ErrRunToken
-			return nil
-		}
-		params := store.ParkPeerRequestParams{
-			ParkKind: optional(string(p.Kind)), ParkReason: optional(p.Reason), ParkGrantable: p.Grantable,
-			SpentUsd: p.SpentUSD, UsedSeconds: p.UsedSeconds, ExpiresAt: msp(p.ExpiresAt), Now: p.Now.UnixMilli(),
-			ID: p.ID, Attempt: p.Attempt, Instance: &p.Instance, TokenHash: &p.TokenHash,
-		}
-		if p.Kind == ParkLimit {
-			params.Fingerprint = optional(limitFingerprint(r.ApprovalCycles + 1))
-		} else {
-			params.Tool, params.Step, params.StepHash = &p.Tool, &p.Step, &p.StepHash
-			params.Fingerprint = &p.StepHash
-		}
-		n, err := q.ParkPeerRequest(ctx, params)
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return errors.New("peer: park lost its own transaction")
-		}
-		out, _, err = getRequest(ctx, q, p.ID)
-		return err
+func parkRowTx(ctx context.Context, q *store.Queries, from []RequestState, p ParkSpec, fingerprint string) (bool, error) {
+	params := store.ParkPeerRequestParams{
+		ParkKind: optional(string(p.Kind)), ParkReason: optional(p.Reason), ParkGrantable: p.Grantable,
+		SpentUsd: p.SpentUSD, UsedSeconds: p.UsedSeconds, DeadlineAt: msp(p.DeadlineAt), Now: p.Now.UnixMilli(),
+		ID: p.ID, FromStates: statesJSON(from), Attempt: p.Attempt, Instance: &p.Instance, TokenHash: &p.TokenHash,
+		Fingerprint: optional(fingerprint),
+	}
+	if p.Kind == ParkStep {
+		params.Tool, params.Step, params.StepHash = &p.Tool, &p.Step, &p.StepHash
+	}
+	n, err := q.ParkPeerRequest(ctx, params)
+	return n == 1, err
+}
+
+func addUsageTx(ctx context.Context, q *store.Queries, id string, spentUSD float64, usedSeconds int64) error {
+	return q.AddPeerRequestUsage(ctx, store.AddPeerRequestUsageParams{
+		SpentUsd: spentUSD, UsedSeconds: usedSeconds, ID: id,
 	})
-	if err != nil {
-		return Request{}, false, err
-	}
-	return out, usageOnly, refused
 }
 
-// runCheck reads a request for a run operation by host: it must exist,
-// target host, be running, and run at attempt and instance.
-func runCheck(ctx context.Context, q *store.Queries, id, host string, attempt int64, instance string) (Request, error) {
-	r, ok, err := getRequest(ctx, q, id)
-	switch {
-	case err != nil:
-		return Request{}, err
-	case !ok:
-		return Request{}, ErrUnknownRequest
-	case r.Target != host:
-		return Request{}, ErrNotPermitted
-	case r.State != ReqRunning:
-		return r, ErrNotRunning
-	case r.Attempt != attempt || r.Instance != instance:
-		return r, ErrSuperseded
-	}
-	return r, nil
-}
-
-func isDomain(err error) bool {
-	for _, e := range []error{ErrUnknownRequest, ErrNotPermitted, ErrNotRunning, ErrSuperseded, ErrRunToken} {
-		if errors.Is(err, e) {
-			return true
-		}
-	}
-	return false
-}
-
-func (d dbStore) PostResult(ctx context.Context, rs ResultSpec) (Request, *Message, bool, error) {
-	var out Request
-	var msg *Message
-	var discarded bool
-	var refused error
-	err := d.s.Tx(ctx, func(q *store.Queries) error {
-		refused, msg, discarded = nil, nil, false
-		r, err := runCheck(ctx, q, rs.ID, rs.Host, rs.Attempt, rs.Instance)
-		switch {
-		case errors.Is(err, ErrNotRunning):
-			// Terminal, parked or re-queued: the result changes nothing.
-			out, discarded = r, true
-			return nil
-		case err != nil && isDomain(err):
-			refused = err
-			return nil
-		case err != nil:
-			return err
-		}
-		if err := q.AddPeerRequestUsage(ctx, store.AddPeerRequestUsageParams{
-			SpentUsd: rs.SpentUSD, UsedSeconds: rs.UsedSeconds, ID: r.ID,
-		}); err != nil {
-			return err
-		}
-		spec := runFinish(r, rs.State, rs.Reason, rs.Now)
-		spec.Summary = rs.Summary
-		ok, fr, m, err := finishTx(ctx, q, spec)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errors.New("peer: result finish lost its own transaction")
-		}
-		out, msg = fr, m
-		return nil
+func approveRowTx(ctx context.Context, q *store.Queries, from []RequestState, id string, round int64, fingerprint string, deadline, now time.Time, addUSD float64, addSeconds int64) (bool, error) {
+	n, err := q.ApprovePeerRequest(ctx, store.ApprovePeerRequestParams{
+		DeadlineAt: msp(deadline), Now: now.UnixMilli(), AddUsd: addUSD, AddSeconds: addSeconds,
+		ID: id, FromStates: statesJSON(from), Round: round, Fingerprint: &fingerprint,
 	})
-	if err != nil {
-		return Request{}, nil, false, err
-	}
-	return out, msg, discarded, refused
+	return n == 1, err
 }
 
-func (d dbStore) FinishRequest(ctx context.Context, f FinishSpec) (bool, Request, *Message, error) {
-	var ok bool
-	var out Request
-	var msg *Message
-	err := d.s.Tx(ctx, func(q *store.Queries) error {
-		var err error
-		ok, out, msg, err = finishTx(ctx, q, f)
-		return err
-	})
-	if err != nil {
-		return false, Request{}, nil, err
-	}
-	return ok, out, msg, nil
+func grantRowTx(ctx context.Context, q *store.Queries, id string, round int64) (bool, error) {
+	n, err := q.GrantPeerRequest(ctx, store.GrantPeerRequestParams{ID: id, Round: round})
+	return n == 1, err
 }
 
-// finishTx is the only writer of terminal states: the compare-and-set and,
+// finishRowTx is the only writer of ended states: the compare-and-set and,
 // when it holds, the request's result message for its sender, in the
 // caller's transaction.
-func finishTx(ctx context.Context, q *store.Queries, f FinishSpec) (bool, Request, *Message, error) {
+func finishRowTx(ctx context.Context, q *store.Queries, from []RequestState, f FinishSpec) (bool, Request, *Message, error) {
 	if !f.To.Terminal() {
-		return false, Request{}, nil, errors.New("peer: finish to a non-terminal state")
+		return false, Request{}, nil, errors.New("peer: finish to a non-ended state")
 	}
-	from := make([]string, len(f.From))
-	for i, s := range f.From {
-		from[i] = string(s)
-	}
-	fromJSON, _ := json.Marshal(from)
 	n, err := q.FinishPeerRequest(ctx, store.FinishPeerRequestParams{
 		ToState: string(f.To), Reason: optional(string(f.Reason)), Summary: optional(f.Summary),
-		Now: f.Now.UnixMilli(), ID: f.ID, FromStates: string(fromJSON),
+		Now: f.Now.UnixMilli(), ID: f.ID, FromStates: statesJSON(from),
 		Attempt: f.Attempt, Instance: f.Instance, DueBy: msp(ptrTime(f.DueBy)), ClaimedBefore: msp(ptrTime(f.ClaimedBefore)),
 	})
 	if err != nil || n == 0 {
@@ -474,83 +324,6 @@ func (d dbStore) MarkNotified(ctx context.Context, id string, round int64, promp
 	return n > 0, err
 }
 
-// DecideRequest is a decision's compare-and-set, in one transaction: refuse
-// it unless the request is parked at the decision's round and fingerprint
-// and its park has not expired, then approve (raising a limit park's
-// allowance) or deny it. A whole-request approval is refused unless the
-// round offers it (WholeRequestOffered) and names the request's content
-// hash; it then grants the request in the same transaction.
-func (d dbStore) DecideRequest(ctx context.Context, ds DecideSpec) (Request, *Message, error) {
-	var out Request
-	var msg *Message
-	var refused error
-	err := d.s.Tx(ctx, func(q *store.Queries) error {
-		out, msg, refused = Request{}, nil, nil
-		r, ok, err := getRequest(ctx, q, ds.RequestID)
-		switch {
-		case err != nil:
-			return err
-		case !ok:
-			refused = RefusedUnknown
-			return nil
-		case r.State != ReqParked:
-			refused = RefusedNotParked
-			return nil
-		case r.ApprovalCycles != ds.Round || r.Fingerprint == "" || r.Fingerprint != ds.Fingerprint:
-			refused = RefusedStale
-			return nil
-		case !ds.Now.Before(r.ExpiresAt):
-			refused = RefusedExpired
-			return nil
-		case ds.Scope == ScopeRequest && (!ds.Approve || !WholeRequestOffered(r)):
-			refused = RefusedScope
-			return nil
-		case ds.Scope == ScopeRequest && ds.Content != RequestContentHash(r):
-			refused = RefusedContent
-			return nil
-		}
-		if !ds.Approve {
-			won, fr, m, err := finishTx(ctx, q, FinishSpec{ID: r.ID, From: []RequestState{ReqParked}, To: ReqDenied, Now: ds.Now})
-			if err != nil {
-				return err
-			}
-			if !won {
-				return errors.New("peer: deny lost its own transaction")
-			}
-			out, msg = fr, m
-			return nil
-		}
-		params := store.ApprovePeerRequestParams{
-			ExpiresAt: msp(ds.ApprovedExpiresAt), Now: ds.Now.UnixMilli(), ID: r.ID, Round: r.ApprovalCycles,
-			Fingerprint: &r.Fingerprint,
-		}
-		if r.ParkKind == ParkLimit {
-			params.AddUsd, params.AddSeconds = AllowanceUSD, AllowanceSeconds
-		}
-		won, err := q.ApprovePeerRequest(ctx, params)
-		if err != nil {
-			return err
-		}
-		if won != 1 {
-			return errors.New("peer: approve lost its own transaction")
-		}
-		if ds.Scope == ScopeRequest {
-			if won, err = q.GrantPeerRequest(ctx, store.GrantPeerRequestParams{ID: r.ID, Round: r.ApprovalCycles}); err != nil {
-				return err
-			}
-			if won != 1 {
-				return errors.New("peer: grant lost its own transaction")
-			}
-		}
-		out, _, err = getRequest(ctx, q, r.ID)
-		return err
-	})
-	if err != nil {
-		return Request{}, nil, err
-	}
-	return out, msg, refused
-}
-
 // metaApprover is the meta key holding the enrolled approver (JSON).
 const metaApprover = "peer_approver"
 
@@ -586,7 +359,7 @@ func (d dbStore) SetApprover(ctx context.Context, a *Approver, now time.Time) ([
 		if err != nil {
 			return err
 		}
-		if _, err := q.ClearPeerRequestGrants(ctx); err != nil {
+		if _, err := q.ClearPeerRequestGrants(ctx, statesJSON(openStates)); err != nil {
 			return err
 		}
 		rows, err := q.ListParkedPeerRequests(ctx)
@@ -620,6 +393,11 @@ func (d dbStore) ListRequests(ctx context.Context, state RequestState, host stri
 	return requestsFrom(rows), err
 }
 
+func statesJSON(states []RequestState) string {
+	b, _ := json.Marshal(states)
+	return string(b)
+}
+
 func msp(t time.Time) *int64 {
 	if t.IsZero() {
 		return nil
@@ -646,7 +424,7 @@ func requestFrom(r store.PeerRequest) Request {
 	return Request{
 		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: deref(r.Repo),
 		State: RequestState(r.State), Attempt: r.Attempt, Instance: deref(r.Instance), TokenHash: deref(r.RunTokenHash),
-		DeliveredAt: timeFrom(r.DeliveredAt), ClaimedAt: timeFrom(r.ClaimedAt), ExpiresAt: timeFrom(r.ExpiresAt),
+		DeliveredAt: timeFrom(r.DeliveredAt), ClaimedAt: timeFrom(r.ClaimedAt), DeadlineAt: timeFrom(r.DeadlineAt),
 		ApprovalCycles: r.ApprovalCycles, Tool: deref(r.Tool), Step: deref(r.Step), StepHash: deref(r.StepHash),
 		ParentID: deref(r.ParentID), NotifiedAt: timeFrom(r.NotifiedAt), PromptID: deref(r.PromptID),
 		Reason: FailReason(deref(r.Reason)), Summary: deref(r.Summary),

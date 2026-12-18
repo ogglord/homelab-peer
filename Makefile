@@ -21,11 +21,12 @@ gen:
 	$(DEV) sqlc generate
 
 # What to run before a commit that touches Go or SQL: formatting, generated
-# code in step with the SQL, vet and the suite.
+# code in step with the SQL, vet, the <1 s lifecycle budget, and the race suite.
 check:
 	$(DEV) gofmt -l cmd internal db | (! grep .)
 	$(DEV) sqlc diff
 	$(DEV) go vet ./...
+	$(DEV) go test -count=1 -timeout 1s ./internal/peer
 	$(DEV) go test -race -count=1 ./...
 
 # The stack's system, as the homelab daemon builds it.

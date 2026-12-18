@@ -1,43 +1,8 @@
 package peer
 
 // A request is one row in peer_requests; the row is authoritative and the
-// result message is a notification derived from it.
-//
-// Transition table. Every transition is one SQL compare-and-set naming its
-// from-states (db/queries/peer.sql); "attempt, instance" means the run's
-// attempt and listener instance must still match. FinishPeerRequest, called
-// only from dbStore's finishTx, is the only writer of a terminal state, and
-// it writes the result message in the same transaction.
-//
-//	from                         to         writer                 guard / statement
-//	(new)                        waiting    Send kind request      InsertPeerRequest
-//	waiting, approved            delivered  stream push            MarkPeerRequestDelivered (attempt)
-//	delivered                    waiting*   hello, busy claim,     RequeuePeerRequests
-//	                                        run end, claim timeout
-//	waiting, delivered, approved running    Claim                  ClaimPeerRequest (attempt; no other
-//	                                                               running request on the host)
-//	running                      parked     Park                   ParkPeerRequest (attempt, instance,
-//	                                                               token)
-//	running                      done       PostResult             finishTx (attempt, instance)
-//	running                      failed     PostResult             finishTx (attempt, instance)
-//	running                      failed     hello lease            finishTx (attempt, instance, claim
-//	                                                               before receipt - LeaseGrace)
-//	running                      failed     silent host (ticker)   finishTx (attempt, instance)
-//	running                      failed     sweep (timeout)        finishTx (attempt, instance, due)
-//	parked                       approved   approve decision       ApprovePeerRequest (round, fingerprint);
-//	                                                               a whole-request one also GrantPeerRequest
-//	parked                       denied     deny decision          finishTx, same tx as the round check
-//	waiting, delivered, parked,  expired    sweep                  finishTx (due)
-//	approved
-//
-// * back to approved when the request is an approved re-run (it has had a
-// round). Decisions are in approval.go (ApplyDecision).
-//
-// Expiry is rewritten by the transitions that enter a state: 24 h from
-// entering waiting, parked or approved; delivered and the requeue keep it, so
-// waiting and delivered share one window; running expires after the
-// request's remaining time allowance plus RunGrace. The sweep runs every
-// minute and before every prune.
+// result message is a notification derived from it. The transition table,
+// guards and after-effects are in lifecycle.go.
 
 import (
 	"context"
@@ -47,7 +12,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
-	"slices"
 	"time"
 	"unicode/utf8"
 )
@@ -67,19 +31,6 @@ const (
 	ReqExpired   RequestState = "expired"
 	ReqCancelled RequestState = "cancelled"
 )
-
-// Terminal reports whether s is a final state.
-func (s RequestState) Terminal() bool {
-	switch s {
-	case ReqDone, ReqFailed, ReqDenied, ReqExpired, ReqCancelled:
-		return true
-	}
-	return false
-}
-
-func (s RequestState) claimable() bool {
-	return s == ReqWaiting || s == ReqDelivered || s == ReqApproved
-}
 
 // FailReason says why a request failed.
 type FailReason string
@@ -166,7 +117,7 @@ type Request struct {
 	TokenHash      string
 	DeliveredAt    time.Time
 	ClaimedAt      time.Time
-	ExpiresAt      time.Time
+	DeadlineAt     time.Time
 	ApprovalCycles int64
 	Tool           string
 	Step           string
@@ -226,7 +177,7 @@ type ParkSpec struct {
 	Grantable            bool
 	SpentUSD             float64
 	UsedSeconds          int64
-	Now, ExpiresAt       time.Time
+	Now, DeadlineAt      time.Time
 }
 
 // ResultSpec is a listener's result for its run.
@@ -241,13 +192,13 @@ type ResultSpec struct {
 	Now                time.Time
 }
 
-// FinishSpec is a terminal transition. From and every set guard must hold.
+// FinishSpec is an ended transition. Every set guard must hold; from-states
+// come from lifecycleTable.
 type FinishSpec struct {
 	ID            string
-	From          []RequestState
 	Attempt       *int64
 	Instance      *string
-	DueBy         *time.Time // expires_at <= DueBy
+	DueBy         *time.Time // deadline_at <= DueBy
 	ClaimedBefore *time.Time // claimed_at < ClaimedBefore
 	To            RequestState
 	Reason        FailReason
@@ -257,7 +208,7 @@ type FinishSpec struct {
 
 func runFinish(r Request, to RequestState, reason FailReason, now time.Time) FinishSpec {
 	return FinishSpec{
-		ID: r.ID, From: []RequestState{ReqRunning}, Attempt: &r.Attempt, Instance: &r.Instance,
+		ID: r.ID, Attempt: &r.Attempt, Instance: &r.Instance,
 		To: to, Reason: reason, Now: now,
 	}
 }
@@ -335,7 +286,7 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 	now := s.now()
 	r := Request{
 		ID: in.ID, Sender: c.Host, Target: in.Target, Text: in.Text, Repo: in.Repo, State: ReqWaiting,
-		ParentID: parent, ExpiresAt: now.Add(QueueTTL), CreatedAt: now, UpdatedAt: now,
+		ParentID: parent, DeadlineAt: now.Add(QueueTTL), CreatedAt: now, UpdatedAt: now,
 	}
 	prev, existing, err := s.st.CreateRequest(ctx, r)
 	if err != nil {
@@ -415,15 +366,14 @@ func (s *Service) Claim(ctx context.Context, c Caller, id string, attempt int64,
 		return Request{}, "", err
 	}
 	token, hash := newRunToken()
-	r, err := s.st.ClaimRequest(ctx, ClaimSpec{
+	rep, err := s.transitionClaim(ctx, ClaimSpec{
 		ID: id, Host: c.Host, Instance: instance, Attempt: attempt, TokenHash: hash,
 		Now: s.now(), Grace: RunGrace,
 	})
 	if err != nil {
 		return Request{}, "", err
 	}
-	s.changed(r.ID)
-	return r, token, nil
+	return rep.req, token, nil
 }
 
 // ParkIn is a park call from a run's hooks or its listener.
@@ -477,37 +427,24 @@ func (s *Service) Park(ctx context.Context, c Caller, in ParkIn) (Request, error
 	if err := validUsage(in.SpentUSD, in.UsedSeconds); err != nil {
 		return Request{}, err
 	}
-	var r Request
-	var usageOnly bool
-	err := s.publishing(func() (*Message, error) {
-		now := s.now()
-		// An approval names the step text the operator sees: the hub hashes
-		// the text it stores and ignores the run's step_hash.
-		step, stepHash := in.Step, ""
-		if in.Kind == ParkStep {
-			stepHash = StepTextHash(step)
-		}
-		var err error
-		r, usageOnly, err = s.st.ParkRequest(ctx, ParkSpec{
-			ID: in.ID, Host: c.Host, Instance: in.Instance, Attempt: in.Attempt, TokenHash: hashToken(in.Token),
-			Kind: in.Kind, Tool: in.Tool, Step: step, StepHash: stepHash,
-			Reason:   Bounded(in.Reason, maxParkReason),
-			SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds,
-			Now: now, ExpiresAt: now.Add(QueueTTL), Grantable: in.Grantable,
-		})
-		return nil, err
+	now := s.now()
+	// An approval names the step text the operator sees: the hub hashes
+	// the text it stores and ignores the run's step_hash.
+	step, stepHash := in.Step, ""
+	if in.Kind == ParkStep {
+		stepHash = StepTextHash(step)
+	}
+	rep, err := s.transitionPark(ctx, ParkSpec{
+		ID: in.ID, Host: c.Host, Instance: in.Instance, Attempt: in.Attempt, TokenHash: hashToken(in.Token),
+		Kind: in.Kind, Tool: in.Tool, Step: step, StepHash: stepHash,
+		Reason:   Bounded(in.Reason, maxParkReason),
+		SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds,
+		Now: now, DeadlineAt: now.Add(QueueTTL), Grantable: in.Grantable,
 	})
 	if err != nil {
 		return Request{}, err
 	}
-	if usageOnly { // already parked and prompted: only the usage changed
-		s.changed(r.ID)
-		return r, nil
-	}
-	s.leftRunning(ctx, r)
-	// The hook's report ends when the listener stops the run, so its context must not cut the prompt short (#3).
-	s.prompt(context.WithoutCancel(ctx), r)
-	return r, nil
+	return rep.req, nil
 }
 
 // ResultIn is a listener's derived outcome for its run.
@@ -543,77 +480,27 @@ func (s *Service) PostResult(ctx context.Context, c Caller, in ResultIn) (Reques
 	if err := validUsage(in.SpentUSD, in.UsedSeconds); err != nil {
 		return Request{}, false, err
 	}
-	var r Request
-	var discarded bool
-	err := s.publishing(func() (*Message, error) {
-		now := s.now()
-		var m *Message
-		var err error
-		r, m, discarded, err = s.st.PostResult(ctx, ResultSpec{
-			ID: in.ID, Host: c.Host, Instance: in.Instance, Attempt: in.Attempt, State: in.State, Reason: in.Reason,
-			Summary:  in.Summary,
-			SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds, Now: now,
-		})
-		return m, err
+	return s.transitionResult(ctx, ResultSpec{
+		ID: in.ID, Host: c.Host, Instance: in.Instance, Attempt: in.Attempt, State: in.State, Reason: in.Reason,
+		Summary: in.Summary, SpentUSD: in.SpentUSD, UsedSeconds: in.UsedSeconds, Now: s.now(),
 	})
-	if err != nil {
-		return Request{}, false, err
-	}
-	if !discarded {
-		s.leftRunning(ctx, r)
-	}
-	return r, discarded, nil
 }
 
-// Cancel moves a non-terminal request to cancelled. Only its sender may cancel
+// Cancel moves a non-ended request to cancelled. Only its sender may cancel
 // it. Cancelling an already-cancelled request is idempotent; cancelling a
-// request that already finished in another terminal state returns
-// ErrAlreadyTerminal. Stops an active run via the target's stream, withdraws
-// any pending Hemma approval prompt, and pushes the target's remaining queue.
+// request that already ended in another state returns ErrAlreadyTerminal.
+// Stops an active run via the target's stream, withdraws any pending Hemma
+// approval prompt, and pushes the target's remaining queue only if the
+// cancelled request was running.
 func (s *Service) Cancel(ctx context.Context, c Caller, id string) (Request, error) {
-	prev, ok, err := s.st.Request(ctx, id)
-	switch {
-	case err != nil:
-		return Request{}, err
-	case !ok:
-		return Request{}, ErrUnknownRequest
-	case prev.Sender != c.Host:
-		return Request{}, ErrNotPermitted
-	case prev.State == ReqCancelled:
-		return prev, nil
-	case prev.State.Terminal():
-		return Request{}, ErrAlreadyTerminal
-	}
-	won, err := s.finish(ctx, FinishSpec{
-		ID:   id,
-		From: []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved},
-		To:   ReqCancelled,
-		Now:  s.now(),
-	})
+	r, prev, changed, err := s.transitionCancel(ctx, c.Host, id, s.now())
 	if err != nil {
 		return Request{}, err
 	}
-	cur, ok, err := s.st.Request(ctx, id)
-	if err != nil {
-		return Request{}, err
+	if changed {
+		s.log.Info("peer request cancelled", "request_id", id, "sender", c.Host, "target", r.Target, "was", prev)
 	}
-	if !ok {
-		return Request{}, ErrUnknownRequest
-	}
-	if !won {
-		if cur.State == ReqCancelled {
-			return cur, nil
-		}
-		return Request{}, ErrAlreadyTerminal
-	}
-	if cur.PromptID != "" {
-		s.withdraw(ctx, cur)
-	}
-	// Notify the target's connected listener to stop the run or drop it from
-	// its local queue. (s.finish already woke waiters and called pushQueued.)
-	s.broker.publishCancel(prev.Target, prev.ID)
-	s.log.Info("peer request cancelled", "request_id", id, "sender", c.Host, "target", prev.Target, "was", prev.State)
-	return cur, nil
+	return r, nil
 }
 
 // ── reading ─────────────────────────────────────────────────────────────
@@ -744,42 +631,13 @@ func (s *Service) publishing(fn func() (*Message, error)) error {
 	return err
 }
 
-// finish runs a terminal transition, publishes its result message in
-// sequence order, and runs the after-effects. It reports whether it won.
-func (s *Service) finish(ctx context.Context, spec FinishSpec) (bool, error) {
-	var ok bool
-	var r Request
-	err := s.publishing(func() (*Message, error) {
-		var m *Message
-		var err error
-		ok, r, m, err = s.st.FinishRequest(ctx, spec)
-		return m, err
-	})
-	if err != nil || !ok {
-		return false, err
-	}
-	if slices.Contains(spec.From, ReqRunning) {
-		s.leftRunning(ctx, r)
-	} else {
-		s.changed(r.ID)
-	}
-	return true, nil
-}
-
-// leftRunning is the after-effect of a run ending (parked or terminal):
-// waiters wake and the host's queue is pushed.
-func (s *Service) leftRunning(ctx context.Context, r Request) {
-	s.changed(r.ID)
-	s.pushQueued(ctx, r.Target)
-}
-
 // pushQueued returns host's delivered requests to the queue and pushes every
 // queued one again, in arrival order. While host's listener reports its gate
 // unverified, the waiting ones fail with gate_unverified instead: it would
 // never claim them.
 func (s *Service) pushQueued(ctx context.Context, host string) {
 	now := s.now()
-	if _, err := s.st.Requeue(ctx, host, now, now); err != nil {
+	if _, err := s.st.Requeue(ctx, host, fromStates(trRequeue), now, now); err != nil {
 		s.log.Warn("peer requeue failed", "host", host, "error", err)
 		return
 	}
@@ -787,7 +645,7 @@ func (s *Service) pushQueued(ctx context.Context, host string) {
 	if !gate && !s.broker.connected(host) {
 		return
 	}
-	reqs, err := s.st.PushableRequests(ctx, host)
+	reqs, err := s.st.PushableRequests(ctx, host, fromStates(trDeliver))
 	if err != nil {
 		s.log.Warn("peer push of queued requests failed", "host", host, "error", err)
 		return
@@ -804,8 +662,8 @@ func (s *Service) pushQueued(ctx context.Context, host string) {
 // failGateUnverified fails a waiting or delivered request whose target's
 // listener reports its gate unverified.
 func (s *Service) failGateUnverified(ctx context.Context, id string) {
-	won, err := s.finish(ctx, FinishSpec{
-		ID: id, From: []RequestState{ReqWaiting, ReqDelivered}, To: ReqFailed, Reason: FailGateUnverified, Now: s.now(),
+	won, err := s.transitionFinish(ctx, trRejectGate, FinishSpec{
+		ID: id, To: ReqFailed, Reason: FailGateUnverified, Now: s.now(),
 	})
 	switch {
 	case err != nil:
@@ -817,7 +675,7 @@ func (s *Service) failGateUnverified(ctx context.Context, id string) {
 
 // markDelivered is the stream's after-push transition.
 func (s *Service) markDelivered(ctx context.Context, r Request) {
-	if _, err := s.st.MarkDelivered(ctx, r.ID, r.Attempt, s.now()); err != nil && ctx.Err() == nil {
+	if _, err := s.st.MarkDelivered(ctx, r.ID, r.Attempt, fromStates(trDeliver), s.now()); err != nil && ctx.Err() == nil {
 		s.log.Warn("peer mark delivered failed", "request_id", r.ID, "error", err)
 	}
 }

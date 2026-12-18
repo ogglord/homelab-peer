@@ -68,7 +68,7 @@ func TestPruneRetention(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	req := `INSERT INTO peer_requests (id, sender, target, text, state, expires_at, parent_id, reason, created_at, updated_at)
+	req := `INSERT INTO peer_requests (id, sender, target, text, state, deadline_at, parent_id, reason, created_at, updated_at)
 		VALUES (?, 'a', 'b', 't', ?, ?, ?, ?, ?, ?)`
 	exec(req, "parent", "done", nil, nil, nil, old, old)
 	exec(req, "child", "failed", nil, "parent", "timeout", old, old)
@@ -83,7 +83,7 @@ func TestPruneRetention(t *testing.T) {
 	exec(out, "o-old", now.Add(-OutcomeRetention-time.Hour).UnixMilli())
 	exec(out, "o-new", recent)
 
-	st, err := s.Prune(ctx, now)
+	st, err := s.Prune(ctx, now, []string{"done", "failed", "denied", "expired", "cancelled"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,8 +118,9 @@ func TestPruneRetention(t *testing.T) {
 	}
 }
 
-// A database at schemaVersion without the migration steps gets them on open,
-// keeping its rows; a database with more steps than this binary knows is
+// A database at schemaVersion without the migration steps (or partway through
+// them) gets the remaining steps on open, keeping its rows and foreign keys
+// across table rebuilds; a database with more steps than this binary knows is
 // refused.
 func TestOpenAppliesSteps(t *testing.T) {
 	t.Parallel()
@@ -129,11 +130,16 @@ func TestOpenAppliesSteps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	steps := db.Migrations()
 	for _, q := range []string{
 		db.Schema,
 		fmt.Sprintf("PRAGMA user_version = %d", schemaVersion),
-		`INSERT INTO peer_requests (id, sender, target, text, state, expires_at, created_at, updated_at)
-		 VALUES ('r1', 'homeassistant', 'homelab', 't', 'waiting', 9999999999999, 1, 1)`,
+		steps[0], // 001_whole_request.sql already applied (prod state before step 2)
+		`INSERT INTO meta (key, value) VALUES ('schema_steps', '1')`,
+		`INSERT INTO peer_requests (id, sender, target, text, state, expires_at, created_at, updated_at, park_grantable, granted_round)
+		 VALUES ('parent', 'homeassistant', 'homelab', 'p', 'done', NULL, 1, 1, 1, 1)`,
+		`INSERT INTO peer_requests (id, sender, target, text, state, expires_at, parent_id, created_at, updated_at)
+		 VALUES ('child', 'homelab', 'homeassistant', 'c', 'waiting', 9999999999999, 'parent', 2, 2)`,
 	} {
 		if _, err := raw.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
@@ -149,13 +155,21 @@ func TestOpenAppliesSteps(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != schemaVersion {
 		t.Fatalf("user_version %d (%v), want %d", v, err, schemaVersion)
 	}
-	want := strconv.Itoa(len(db.Migrations()))
+	want := strconv.Itoa(len(steps))
 	if got, ok, err := s.Meta(ctx, metaSchemaSteps); err != nil || !ok || got != want || want == "0" {
 		t.Fatalf("schema_steps %q %v %v, want %s", got, ok, err, want)
 	}
-	r, err := s.Queries().GetPeerRequest(ctx, "r1")
-	if err != nil || r.Text != "t" || r.ParkGrantable || r.GrantedRound != nil {
-		t.Fatalf("row after the steps: %+v %v", r, err)
+	parent, err := s.Queries().GetPeerRequest(ctx, "parent")
+	if err != nil || parent.Text != "p" || !parent.ParkGrantable || parent.GrantedRound == nil || *parent.GrantedRound != 1 || parent.DeadlineAt != nil {
+		t.Fatalf("parent after rebuild: %+v %v", parent, err)
+	}
+	child, err := s.Queries().GetPeerRequest(ctx, "child")
+	if err != nil || child.ParentID == nil || *child.ParentID != "parent" || child.DeadlineAt == nil || *child.DeadlineAt != 9999999999999 {
+		t.Fatalf("child after rebuild: %+v %v", child, err)
+	}
+	// Self-referencing FK survives the table rebuild and foreign_keys is back ON.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM peer_requests WHERE id = 'parent'`); err == nil {
+		t.Fatal("deleting referenced parent succeeded; FK enforcement did not survive rebuild")
 	}
 	// A database migrated by a newer binary is refused.
 	if err := s.SetMeta(ctx, metaSchemaSteps, "99"); err != nil {

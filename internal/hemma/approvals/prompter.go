@@ -20,8 +20,12 @@ const (
 	maxReason = 300
 )
 
-// noteExpired is the withdrawn note of a prompt whose request expired.
-const noteExpired = "the request expired"
+// Withdraw notes shown on the phone, keyed by peer.WithdrawReason.
+const (
+	noteExpired        = "the request expired"
+	noteCancelled      = "the request was cancelled"
+	noteApproverChange = "the approver phone changed"
+)
 
 // errNoApprover leaves a round unprompted: the hub's sweep retries it, and
 // until a phone enrols the request waits on the dashboard.
@@ -58,7 +62,7 @@ func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, erro
 		Text:      cut16(r.Text, maxText),
 		Step:      cut16(stepOf(r), maxStep),
 		Reason:    peer.Bounded(r.ParkReason, maxReason),
-		ExpiresAt: r.ExpiresAt.Unix(),
+		ExpiresAt: r.DeadlineAt.Unix(),
 		Signer:    hemma.Signer{KeyID: a.KeyID, PublicKey: a.PublicKey, Name: a.Name},
 	}
 	if peer.WholeRequestOffered(r) {
@@ -71,12 +75,24 @@ func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, erro
 
 // Withdraw reports a prompted round whose request left parked without a
 // decision. Best effort: a failure is logged.
-func (p *Prompter) Withdraw(ctx context.Context, r peer.Request) {
+func (p *Prompter) Withdraw(ctx context.Context, r peer.Request, reason peer.WithdrawReason) {
 	if r.PromptID == "" {
 		return
 	}
-	if err := p.Client.PostState(ctx, r.PromptID, hemma.StateWithdrawn, noteExpired); err != nil {
-		p.log().Warn("hemma: withdrawing the approval failed", "request_id", r.ID, "prompt_id", r.PromptID, "error", err)
+	note := withdrawNote(reason)
+	if err := p.Client.PostState(ctx, r.PromptID, hemma.StateWithdrawn, note); err != nil {
+		p.log().Warn("hemma: withdrawing the approval failed", "request_id", r.ID, "prompt_id", r.PromptID, "reason", reason, "error", err)
+	}
+}
+
+func withdrawNote(reason peer.WithdrawReason) string {
+	switch reason {
+	case peer.WithdrawCancelled:
+		return noteCancelled
+	case peer.WithdrawApproverChange:
+		return noteApproverChange
+	default:
+		return noteExpired
 	}
 }
 

@@ -125,8 +125,7 @@ func queryInt(r *http.Request, name string, def int64) (int64, error) {
 // queryState reads the optional request state filter.
 func queryState(r *http.Request) (RequestState, error) {
 	st := RequestState(r.URL.Query().Get("state"))
-	switch st {
-	case "", ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqDone, ReqFailed, ReqDenied, ReqExpired, ReqCancelled:
+	if st == "" || st.valid() {
 		return st, nil
 	}
 	return "", httpx.BadRequest("invalid_state", "state is not a request state")

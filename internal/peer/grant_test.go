@@ -94,22 +94,29 @@ func TestWholeRequestOffered(t *testing.T) {
 	}
 }
 
-// haRequest stores request id as Home Assistant's (UntrustedSender): the
-// test hub's request helper sends from homelab, so the row's sender is set
-// after; the hub hashes the stored row, so the content follows.
+var haSender = caller(UntrustedSender, allKinds)
+
+// haRequest sends request id from Home Assistant (UntrustedSender) to homelab.
 func (h *hub) haRequest(t *testing.T, id string) {
 	t.Helper()
-	h.request(t, id, "homeassistant")
-	h.exec(t, "UPDATE peer_requests SET sender = ? WHERE id = ?", UntrustedSender, id)
+	res, err := h.svc.Send(context.Background(), haSender, Send{ID: id, Kind: KindRequest, Target: "homelab", Text: "list add-ons"})
+	if err != nil || res.State != OutcomeStored {
+		t.Fatalf("ha send request %s = %+v, %v", id, res, err)
+	}
 }
 
-// parkGrantable claims id at its current attempt and parks it on step as
-// the untrusted-sender rule does (grantable).
-func (h *hub) parkGrantable(t *testing.T, id, step string, grantable bool) Request {
+const labInst = "lab-1"
+
+// parkGrantable claims id on target and parks it on step as the
+// untrusted-sender rule does (grantable).
+func (h *hub) parkGrantable(t *testing.T, target Caller, inst, id, step string, grantable bool) Request {
 	t.Helper()
 	at := h.req(t, id).Attempt
-	token := h.claim(t, id, at)
-	r, err := h.svc.Park(context.Background(), haCaller, ParkIn{ID: id, Instance: haInst, Token: token, Attempt: at + 1,
+	_, token, err := h.svc.Claim(context.Background(), target, id, at, inst)
+	if err != nil {
+		t.Fatalf("claim %s: %v", id, err)
+	}
+	r, err := h.svc.Park(context.Background(), target, ParkIn{ID: id, Instance: inst, Token: token, Attempt: at + 1,
 		Tool: "Bash", Step: step, Grantable: grantable})
 	if err != nil {
 		t.Fatal(err)
@@ -124,9 +131,10 @@ func TestWholeRequestApproval(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, clk := reqHub(t)
+	h.hello(t, homelab, labInst)
 	h.hello(t, haCaller, haInst)
 	h.haRequest(t, "r1")
-	parked := h.parkGrantable(t, "r1", testStep, true)
+	parked := h.parkGrantable(t, homelab, labInst, "r1", testStep, true)
 	if !parked.ParkGrantable || !WholeRequestOffered(parked) {
 		t.Fatalf("grantable park: %+v", parked)
 	}
@@ -161,16 +169,15 @@ func TestWholeRequestApproval(t *testing.T) {
 
 	// The next run claims it with the grant and parks again (a classifier
 	// block, or a forged grantable park): no second grant, the step only.
-	claimed, token, err := h.svc.Claim(ctx, haCaller, "r1", r.Attempt, haInst)
+	claimed, token, err := h.svc.Claim(ctx, homelab, "r1", r.Attempt, labInst)
 	if err != nil || !claimed.Granted() {
 		t.Fatalf("claim of a granted request: %+v %v", claimed, err)
 	}
 	// A granted run may not send a request, whatever form the call took.
-	haSends := caller("homeassistant", allKinds)
-	if _, err := h.svc.Send(ctx, haSends, Send{ID: "child", Kind: KindRequest, Target: "homelab", Text: "x", RunToken: token}); !errors.Is(err, ErrGrantedRequest) {
+	if _, err := h.svc.Send(ctx, homelab, Send{ID: "child", Kind: KindRequest, Target: "devbox", Text: "x", RunToken: token}); !errors.Is(err, ErrGrantedRequest) {
 		t.Fatalf("a granted run sent a request: %v", err)
 	}
-	again, err := h.svc.Park(ctx, haCaller, ParkIn{ID: "r1", Instance: haInst, Token: token, Attempt: claimed.Attempt,
+	again, err := h.svc.Park(ctx, homelab, ParkIn{ID: "r1", Instance: labInst, Token: token, Attempt: claimed.Attempt,
 		Tool: "Bash", Step: "rm y", Grantable: true})
 	if err != nil || !again.Granted() || WholeRequestOffered(again) {
 		t.Fatalf("second park of a granted request: %+v %v", again, err)
@@ -182,7 +189,7 @@ func TestWholeRequestApproval(t *testing.T) {
 
 	// A park the listener did not mark grantable takes the step only.
 	h.haRequest(t, "r2")
-	p2 := h.parkGrantable(t, "r2", testStep, false)
+	p2 := h.parkGrantable(t, homelab, labInst, "r2", testStep, false)
 	refused(whole("r2", 1, stepHash, RequestContentHash(p2), true), RefusedScope)
 	if r, err := h.decide(t, "r2", true); err != nil || r.State != ReqApproved || r.Granted() {
 		t.Fatalf("step approval: %+v %v", r, err)
@@ -191,7 +198,7 @@ func TestWholeRequestApproval(t *testing.T) {
 	// Another sender's request is never offered whole, even if its run
 	// marks the park grantable: no listener rule would lift.
 	h.request(t, "r4", "homeassistant")
-	p4 := h.parkGrantable(t, "r4", testStep, true)
+	p4 := h.parkGrantable(t, haCaller, haInst, "r4", testStep, true)
 	if WholeRequestOffered(p4) {
 		t.Fatalf("homelab's request offered whole: %+v", p4)
 	}
@@ -199,8 +206,11 @@ func TestWholeRequestApproval(t *testing.T) {
 
 	// A limit park is never grantable.
 	h.haRequest(t, "r3")
-	token = h.claim(t, "r3", 0)
-	if _, err := h.svc.Park(ctx, haCaller, ParkIn{ID: "r3", Instance: haInst, Token: token, Attempt: 1, Kind: ParkLimit, Grantable: true}); err == nil {
+	_, token, err = h.svc.Claim(ctx, homelab, "r3", 0, labInst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Park(ctx, homelab, ParkIn{ID: "r3", Instance: labInst, Token: token, Attempt: 1, Kind: ParkLimit, Grantable: true}); err == nil {
 		t.Fatal("a grantable limit park was taken")
 	}
 }
@@ -212,21 +222,29 @@ func TestApproverChangeClearsGrants(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, clk := reqHub(t)
-	h.hello(t, haCaller, haInst)
-	grant := func(id string) {
+	h.hello(t, homelab, labInst)
+	grant := func(id string) Request {
 		t.Helper()
 		h.haRequest(t, id)
-		p := h.parkGrantable(t, id, testStep, true)
-		if _, err := h.svc.ApplyDecision(ctx, Decision{RequestID: id, Round: 1, Fingerprint: stepHash, Approve: true,
-			Scope: ScopeRequest, Content: RequestContentHash(p), ExpiresAt: clk.now().Add(time.Minute)}); err != nil {
+		p := h.parkGrantable(t, homelab, labInst, id, testStep, true)
+		r, err := h.svc.ApplyDecision(ctx, Decision{RequestID: id, Round: 1, Fingerprint: stepHash, Approve: true,
+			Scope: ScopeRequest, Content: RequestContentHash(p), ExpiresAt: clk.now().Add(time.Minute)})
+		if err != nil {
 			t.Fatal(err)
 		}
+		return r
 	}
 	grant("open")
-	grant("ended")
-	h.exec(t, "UPDATE peer_requests SET state = 'done', expires_at = NULL WHERE id = 'ended'")
+	ended := grant("ended")
+	claimed, _, err := h.svc.Claim(ctx, homelab, "ended", ended.Attempt, labInst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, discarded, err := h.svc.PostResult(ctx, homelab, ResultIn{ID: "ended", Instance: labInst, Attempt: claimed.Attempt, State: ReqDone}); err != nil || discarded {
+		t.Fatalf("finish ended: discarded=%v err=%v", discarded, err)
+	}
 	h.haRequest(t, "parked")
-	h.parkGrantable(t, "parked", testStep, true)
+	h.parkGrantable(t, homelab, labInst, "parked", testStep, true)
 
 	pub, keyID, _ := phoneKey(t, elliptic.P256())
 	if _, err := h.svc.EnrolApprover(ctx, EnrolIn{Code: h.svc.MintApproverCode().Code, PublicKey: pub, KeyID: keyID, Name: "iPhone"}); err != nil {

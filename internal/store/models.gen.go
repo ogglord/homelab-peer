@@ -52,7 +52,7 @@ type PeerRequest struct {
 	RunTokenHash     *string
 	DeliveredAt      *int64
 	ClaimedAt        *int64
-	ExpiresAt        *int64
+	DeadlineAt       *int64
 	ApprovalCycles   int64
 	Tool             *string
 	Step             *string

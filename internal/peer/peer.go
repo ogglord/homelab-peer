@@ -13,7 +13,7 @@
 //
 // A status is stored and pushed to its target's listener. A request is
 // stored, pushed, claimed by the target's listener for one run at a time,
-// and ends in one terminal outcome (request.go has the transition table,
+// and ends in one terminal outcome (lifecycle.go has the transition table,
 // lease.go the listener leases and the expiry sweep).
 package peer
 

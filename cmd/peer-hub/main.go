@@ -156,7 +156,7 @@ func serve(c *cli.Context) error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		svc.Run(gctx, func(ctx context.Context, now time.Time) error {
-			ps, err := st.Prune(ctx, now)
+			ps, err := st.Prune(ctx, now, peer.EndedStates())
 			if err == nil && ps != (store.PruneStats{}) {
 				plog.Info("pruned", "requests", ps.Requests, "messages", ps.Messages, "outcomes", ps.Outcomes)
 			}

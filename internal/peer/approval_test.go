@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -22,21 +21,6 @@ import (
 	"testing"
 	"time"
 )
-
-// count runs a count query through its own read-only handle.
-func (h *hub) count(t *testing.T, q string, args ...any) int {
-	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+h.dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var n int
-	if err := db.QueryRow(q, args...).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
-}
 
 // call serves one request on handler h and returns the status and body.
 func call(t *testing.T, h http.Handler, method, path string, body any) (int, []byte) {
@@ -60,13 +44,18 @@ func problemCode(b []byte) string {
 	return p.Code
 }
 
+type withdrawal struct {
+	req    Request
+	reason WithdrawReason
+}
+
 // fakePrompter records prompts and withdrawals; fail makes delivery fail.
 // cancelable counts prompts sent with a context that can be cancelled.
 type fakePrompter struct {
 	mu         sync.Mutex
 	fail       bool
 	sent       []Request
-	withdrawn  []Request
+	withdrawn  []withdrawal
 	cancelable int
 }
 
@@ -83,10 +72,10 @@ func (f *fakePrompter) SendPrompt(ctx context.Context, r Request) (string, error
 	return "prompt-" + r.ID, nil
 }
 
-func (f *fakePrompter) Withdraw(_ context.Context, r Request) {
+func (f *fakePrompter) Withdraw(_ context.Context, r Request, reason WithdrawReason) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.withdrawn = append(f.withdrawn, r)
+	f.withdrawn = append(f.withdrawn, withdrawal{req: r, reason: reason})
 }
 
 func (f *fakePrompter) counts() (sent, withdrawn int) {
@@ -273,7 +262,7 @@ func TestApplyDecision(t *testing.T) {
 	}
 
 	r, err := h.svc.ApplyDecision(ctx, Decision{RequestID: "r1", Round: 1, Fingerprint: stepHash, Approve: true, ExpiresAt: exp})
-	if err != nil || r.State != ReqApproved || r.StepHash != stepHash || !r.ExpiresAt.Equal(clk.now().Add(QueueTTL)) {
+	if err != nil || r.State != ReqApproved || r.StepHash != stepHash || !r.DeadlineAt.Equal(clk.now().Add(QueueTTL)) {
 		t.Fatalf("approve: %+v %v", r, err)
 	}
 	refused(Decision{RequestID: "r1", Round: 1, Fingerprint: stepHash, Approve: false, ExpiresAt: exp}, RefusedNotParked)
@@ -327,7 +316,7 @@ func TestPromptOnParkSweepAndWithdraw(t *testing.T) {
 	if _, err := h.svc.Sweep(ctx, clk.now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, withdrawn := p.counts(); withdrawn != 1 || p.withdrawn[0].ID != "r1" || p.withdrawn[0].PromptID != "prompt-r1" {
+	if _, withdrawn := p.counts(); withdrawn != 1 || p.withdrawn[0].req.ID != "r1" || p.withdrawn[0].req.PromptID != "prompt-r1" || p.withdrawn[0].reason != WithdrawExpired {
 		t.Fatalf("withdrawn %+v", p.withdrawn)
 	}
 }
@@ -627,7 +616,10 @@ func TestApproverChangeRoundsParkedRequestsAgain(t *testing.T) {
 	}
 	var withdrawn []string
 	for _, w := range p.withdrawn {
-		withdrawn = append(withdrawn, w.PromptID)
+		if w.reason != WithdrawApproverChange {
+			t.Fatalf("withdraw reason %q, want %q", w.reason, WithdrawApproverChange)
+		}
+		withdrawn = append(withdrawn, w.req.PromptID)
 	}
 	if got := strings.Join(withdrawn, ","); got != "prompt-step,prompt-limit" && got != "prompt-limit,prompt-step" {
 		t.Fatalf("withdrawn prompts %s", got)

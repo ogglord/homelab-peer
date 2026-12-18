@@ -91,7 +91,7 @@ func (s *Service) lease(ctx context.Context, host, instance string, runs []strin
 		}
 		spec := runFinish(r, ReqFailed, FailListenerLost, receipt)
 		spec.ClaimedBefore = &cutoff
-		won, err := s.finish(ctx, spec)
+		won, err := s.transitionFinish(ctx, trLose, spec)
 		if err != nil {
 			return nil, err
 		}
@@ -122,9 +122,9 @@ func (s *Service) cancelList(ctx context.Context, host, instance string, runs []
 	return cancel, nil
 }
 
-// Sweep ends every request whose expiry is due at now: queued and parked
+// Sweep ends every request whose deadline is due at now: queued and parked
 // ones expire, running ones fail with timeout. Each is a compare-and-set on
-// the due expiry, so a transition that moved the request first wins. It
+// the due deadline, so a transition that moved the request first wins. It
 // runs every SweepEvery and before every prune.
 func (s *Service) Sweep(ctx context.Context, now time.Time) (int, error) {
 	due, err := s.st.DueRequests(ctx, now)
@@ -136,22 +136,19 @@ func (s *Service) Sweep(ctx context.Context, now time.Time) (int, error) {
 	}
 	n := 0
 	for _, r := range due {
+		var tr transitionName
 		var spec FinishSpec
 		if r.State == ReqRunning {
+			tr = trLose
 			spec = runFinish(r, ReqFailed, FailTimeout, now)
 		} else {
-			spec = FinishSpec{
-				ID: r.ID, From: []RequestState{ReqWaiting, ReqDelivered, ReqParked, ReqApproved},
-				To: ReqExpired, Now: now,
-			}
+			tr = trExpire
+			spec = FinishSpec{ID: r.ID, To: ReqExpired, Now: now}
 		}
 		spec.DueBy = &now
-		won, err := s.finish(ctx, spec)
+		won, err := s.transitionFinish(ctx, tr, spec)
 		if err != nil {
 			return n, err
-		}
-		if won && r.State == ReqParked {
-			s.withdraw(ctx, r)
 		}
 		if won {
 			n++
@@ -185,7 +182,7 @@ func (s *Service) loseSilentHosts(ctx context.Context, now time.Time) (int, erro
 			return n, err
 		}
 		for _, r := range running {
-			won, err := s.finish(ctx, runFinish(r, ReqFailed, FailListenerLost, now))
+			won, err := s.transitionFinish(ctx, trLose, runFinish(r, ReqFailed, FailListenerLost, now))
 			if err != nil {
 				return n, err
 			}
@@ -201,7 +198,7 @@ func (s *Service) loseSilentHosts(ctx context.Context, now time.Time) (int, erro
 // requeueStale returns delivered requests nobody claimed within ClaimTimeout
 // to the queue and pushes them again.
 func (s *Service) requeueStale(ctx context.Context, now time.Time) error {
-	hosts, err := s.st.Requeue(ctx, "", now.Add(-ClaimTimeout), now)
+	hosts, err := s.st.Requeue(ctx, "", fromStates(trRequeue), now.Add(-ClaimTimeout), now)
 	if err != nil {
 		return err
 	}

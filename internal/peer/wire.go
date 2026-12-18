@@ -253,7 +253,7 @@ func requestOut(r Request) requestJSON {
 		State: r.State, Attempt: r.Attempt, Instance: optional(r.Instance),
 		ApprovalCycles: r.ApprovalCycles, Tool: optional(r.Tool), Step: optional(r.Step), StepHash: optional(r.StepHash),
 		Summary: optional(r.Summary), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
-		DeliveredAt: timeOut(r.DeliveredAt), ClaimedAt: timeOut(r.ClaimedAt), ExpiresAt: timeOut(r.ExpiresAt),
+		DeliveredAt: timeOut(r.DeliveredAt), ClaimedAt: timeOut(r.ClaimedAt), ExpiresAt: timeOut(r.DeadlineAt),
 		NotifiedAt: timeOut(r.NotifiedAt), ParentID: optional(r.ParentID), Fingerprint: optional(r.Fingerprint),
 		ParkReason: optional(r.ParkReason), PromptID: optional(r.PromptID),
 		SpentUSD: r.SpentUSD, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUSD, AllowanceSeconds: r.AllowanceSeconds,
@@ -282,7 +282,7 @@ func frameOut(r Request) requestFrameJSON {
 	return requestFrameJSON{
 		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
 		State: r.State, Attempt: r.Attempt, ApprovalCycles: r.ApprovalCycles,
-		StepHash: optional(r.StepHash), ParentID: optional(r.ParentID), CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt,
+		StepHash: optional(r.StepHash), ParentID: optional(r.ParentID), CreatedAt: r.CreatedAt, ExpiresAt: r.DeadlineAt,
 	}
 }
 

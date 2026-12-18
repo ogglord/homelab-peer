@@ -2,9 +2,9 @@ package peer
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -88,19 +88,6 @@ func (h *hub) req(t *testing.T, id string) Request {
 	return r
 }
 
-// exec runs SQL on the hub's database through its own handle (test setup only).
-func (h *hub) exec(t *testing.T, q string, args ...any) {
-	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+h.dbPath+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.Exec(q, args...); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // results is every result message of request id.
 func (h *hub) results(t *testing.T, id string) []Message {
 	t.Helper()
@@ -122,7 +109,7 @@ func (h *hub) results(t *testing.T, id string) []Message {
 // is pushed the result message and reads the outcome through wait.
 func TestRequestLoopOverHTTP(t *testing.T) {
 	t.Parallel()
-	h := newHub(t)
+	h := newDiskHub(t)
 	lab, ha := h.as(t, homelab), h.as(t, haCaller)
 	if r := ha.hello(haInst, t0); r.status != http.StatusOK {
 		t.Fatalf("hello: %d %s", r.status, r.body)
@@ -252,7 +239,7 @@ func TestRequestCreation(t *testing.T) {
 	if _, err := h.svc.Send(ctx, ha, Send{ID: "r1", Kind: KindRequest, Target: "homeassistant", Text: "x"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("another sender reusing a request id: %v", err)
 	}
-	if r := h.req(t, "r1"); r.State != ReqWaiting || !r.ExpiresAt.Equal(t0.Add(QueueTTL)) {
+	if r := h.req(t, "r1"); r.State != ReqWaiting || !r.DeadlineAt.Equal(t0.Add(QueueTTL)) {
 		t.Fatalf("row %+v", r)
 	}
 }
@@ -301,7 +288,7 @@ func TestConcurrentClaimsOneWins(t *testing.T) {
 	h, _ := reqHub(t)
 	h.hello(t, haCaller, haInst)
 	h.request(t, "r1", "homeassistant")
-	if ok, err := h.svc.st.MarkDelivered(ctx, "r1", 0, t0); err != nil || !ok {
+	if ok, err := h.svc.st.MarkDelivered(ctx, "r1", 0, fromStates(trDeliver), t0); err != nil || !ok {
 		t.Fatalf("mark delivered: %v %v", ok, err)
 	}
 	var wg sync.WaitGroup
@@ -345,10 +332,22 @@ func TestOneRunPerHost(t *testing.T) {
 	s, _ := ha.stream(haInst, 0)
 	h.request(t, "r1", "homeassistant")
 	h.request(t, "r2", "homeassistant")
-	for _, want := range []string{"r1", "r2"} {
-		if f, _ := s.next(); f.event != "request" || !strings.Contains(f.data, `"id":"`+want+`"`) {
-			t.Fatalf("frame %+v, want %s", f, want)
+	// Request frames may repeat when an early live push duplicates the
+	// stream's initial replay, so collect distinct ids until r1 and r2 arrive.
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		f, _ := s.next()
+		if f.event != "request" {
+			t.Fatalf("frame %+v, want request", f)
 		}
+		var rf requestFrameJSON
+		if err := json.Unmarshal([]byte(f.data), &rf); err != nil {
+			t.Fatal(err)
+		}
+		if rf.ID != "r1" && rf.ID != "r2" {
+			t.Fatalf("frame %+v, want r1 or r2", f)
+		}
+		seen[rf.ID] = true
 	}
 	h.claim(t, "r1", 0)
 	if _, _, err := h.svc.Claim(ctx, haCaller, "r2", 0, haInst); !errors.Is(err, ErrBusy) {
@@ -431,7 +430,9 @@ func TestFinishIsOneTransaction(t *testing.T) {
 	h, clk := reqHub(t)
 	h.request(t, "r1", "homeassistant")
 	// A message already holding the result's id makes its insert fail.
-	h.exec(t, `INSERT INTO peer_messages (id, kind, sender, target, phase, created_at) VALUES (?, 'status', 'homeassistant', 'x', 'info', 1)`, resultMessageID("r1"))
+	if _, err := h.svc.Send(ctx, haCaller, Send{ID: resultMessageID("r1"), Kind: KindStatus, Target: "homelab", Phase: "info"}); err != nil {
+		t.Fatal(err)
+	}
 	clk.set(t0.Add(QueueTTL + time.Minute))
 	if _, err := h.svc.Sweep(ctx, clk.now()); err == nil {
 		t.Fatal("sweep succeeded with a failing message insert")
@@ -448,18 +449,20 @@ func TestSweepExpiresOnlyDueRequests(t *testing.T) {
 	ctx := context.Background()
 	h, clk := reqHub(t)
 	h.hello(t, haCaller, haInst)
-	for _, id := range []string{"waiting", "delivered", "approved", "parked", "young"} {
+	for _, id := range []string{"waiting", "delivered", "approved", "parked"} {
 		h.request(t, id, "homeassistant")
 	}
-	if _, err := h.svc.st.MarkDelivered(ctx, "delivered", 0, t0.Add(time.Hour)); err != nil {
+	if _, err := h.svc.st.MarkDelivered(ctx, "delivered", 0, fromStates(trDeliver), t0.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	h.exec(t, `UPDATE peer_requests SET state = 'approved' WHERE id = 'approved'`)
-	token := h.claim(t, "parked", 0)
-	if _, err := h.svc.Park(ctx, haCaller, ParkIn{ID: "parked", Instance: haInst, Token: token, Attempt: 1, Tool: "Bash", Step: testStep}); err != nil {
+	h.parkStep(t, "approved", testStep)
+	if _, err := h.decide(t, "approved", true); err != nil {
 		t.Fatal(err)
 	}
-	h.exec(t, `UPDATE peer_requests SET expires_at = ? WHERE id = 'young'`, t0.Add(QueueTTL+2*time.Hour).UnixMilli())
+	h.parkStep(t, "parked", testStep)
+	// Sent later so its 24 h deadline has not passed when the others expire.
+	clk.set(t0.Add(2 * time.Hour))
+	h.request(t, "young", "homeassistant")
 
 	clk.set(t0.Add(QueueTTL + time.Minute))
 	n, err := h.svc.Sweep(ctx, clk.now())
@@ -476,21 +479,26 @@ func TestSweepExpiresOnlyDueRequests(t *testing.T) {
 	}
 }
 
-// A request that re-entered an expirable state with a fresh expiry after the
-// sweep read it (an approval of a parked request) is not expired on the
-// stale read: the compare-and-set names the due expiry.
+// A request that re-entered an expirable state with a fresh deadline after
+// the sweep read it (an approval of a parked request) is not expired on the
+// stale read: the compare-and-set names the due deadline.
 func TestSweepDoesNotExpireAMovedRequest(t *testing.T) {
 	t.Parallel()
-	clk := &clock{t: t0}
-	h := newHub(t)
-	h.svc.afterDue = func() {
-		h.exec(t, `UPDATE peer_requests SET state = 'approved', expires_at = ? WHERE id = 'r1'`, clk.now().Add(QueueTTL).UnixMilli())
-	}
-	h.svc.now, h.svc.started = clk.now, t0
+	h, clk := reqHub(t)
+	h.hello(t, haCaller, haInst)
 	h.request(t, "r1", "homeassistant")
-	h.exec(t, `UPDATE peer_requests SET state = 'parked' WHERE id = 'r1'`)
-	clk.set(t0.Add(QueueTTL + time.Minute))
-	if n, err := h.svc.Sweep(context.Background(), clk.now()); err != nil || n != 0 {
+	h.parkStep(t, "r1", testStep)
+	// Sweep reads due at t0+QueueTTL+1m while the concurrent approval happens
+	// just before the park's deadline, setting a fresh 24 h deadline.
+	h.svc.afterDue = func() {
+		clk.set(t0.Add(QueueTTL - time.Minute))
+		if _, err := h.decide(t, "r1", true); err != nil {
+			t.Errorf("concurrent approve: %v", err)
+		}
+	}
+	sweepAt := t0.Add(QueueTTL + time.Minute)
+	clk.set(sweepAt)
+	if n, err := h.svc.Sweep(context.Background(), sweepAt); err != nil || n != 0 {
 		t.Fatalf("sweep ended %d (%v)", n, err)
 	}
 	if r := h.req(t, "r1"); r.State != ReqApproved {
@@ -501,28 +509,29 @@ func TestSweepDoesNotExpireAMovedRequest(t *testing.T) {
 // writer is one party that can move a request.
 type writer struct {
 	name string
-	run  func(ctx context.Context, h *hub, now time.Time, token string) bool
+	run  func(ctx context.Context, h *hub, id string, now time.Time, token string) bool
 }
 
 var (
-	wSweep = writer{"sweep", func(ctx context.Context, h *hub, now time.Time, _ string) bool {
+	wSweep = writer{"sweep", func(ctx context.Context, h *hub, _ string, now time.Time, _ string) bool {
 		n, err := h.svc.Sweep(ctx, now)
 		return err == nil && n == 1
 	}}
-	wClaim = writer{"claim", func(ctx context.Context, h *hub, _ time.Time, _ string) bool {
-		_, _, err := h.svc.Claim(ctx, haCaller, "r1", 0, haInst)
+	wClaim = writer{"claim", func(ctx context.Context, h *hub, id string, _ time.Time, _ string) bool {
+		r, _, _ := h.svc.st.Request(ctx, id)
+		_, _, err := h.svc.Claim(ctx, haCaller, id, r.Attempt, haInst)
 		return err == nil
 	}}
-	wHello = writer{"hello", func(ctx context.Context, h *hub, _ time.Time, _ string) bool {
+	wHello = writer{"hello", func(ctx context.Context, h *hub, _ string, _ time.Time, _ string) bool {
 		res, err := h.svc.Hello(ctx, haCaller, HelloIn{Instance: haInst, StartedAt: t0})
 		return err == nil && len(res.Lost) == 1
 	}}
-	wPark = writer{"park", func(ctx context.Context, h *hub, _ time.Time, token string) bool {
-		r, err := h.svc.Park(ctx, haCaller, ParkIn{ID: "r1", Instance: haInst, Token: token, Attempt: 1, Tool: "Bash", Step: testStep})
+	wPark = writer{"park", func(ctx context.Context, h *hub, id string, _ time.Time, token string) bool {
+		r, err := h.svc.Park(ctx, haCaller, ParkIn{ID: id, Instance: haInst, Token: token, Attempt: 1, Tool: "Bash", Step: testStep})
 		return err == nil && r.State == ReqParked
 	}}
-	wResult = writer{"result", func(ctx context.Context, h *hub, _ time.Time, _ string) bool {
-		_, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, State: ReqDone})
+	wResult = writer{"result", func(ctx context.Context, h *hub, id string, _ time.Time, _ string) bool {
+		_, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: id, Instance: haInst, Attempt: 1, State: ReqDone})
 		return err == nil && !discarded
 	}}
 )
@@ -532,6 +541,8 @@ var (
 // exists exactly when the winner ended the request.
 func TestWritersExactlyOneWins(t *testing.T) {
 	t.Parallel()
+	h, clk := reqHub(t)
+	h.hello(t, haCaller, haInst)
 	queued := []writer{wSweep, wClaim}
 	running := []writer{wSweep, wHello, wPark, wResult}
 	cases := []struct {
@@ -540,6 +551,7 @@ func TestWritersExactlyOneWins(t *testing.T) {
 	}{
 		{ReqWaiting, queued}, {ReqDelivered, queued}, {ReqApproved, queued}, {ReqRunning, running},
 	}
+	seq := 0
 	for _, tc := range cases {
 		for i, a := range tc.writers {
 			for j, b := range tc.writers {
@@ -554,31 +566,44 @@ func TestWritersExactlyOneWins(t *testing.T) {
 						}
 						name = string(tc.state) + "/" + a.name + "-with-" + b.name
 					}
-					t.Run(name, func(t *testing.T) { raceWriters(t, tc.state, a, b, concurrent) })
+					seq++
+					id := fmt.Sprintf("r-%d", seq)
+					t.Run(name, func(t *testing.T) {
+						raceWriters(t, h, clk, id, tc.state, a, b, concurrent)
+					})
 				}
 			}
 		}
 	}
 }
 
-func raceWriters(t *testing.T, state RequestState, a, b writer, concurrent bool) {
+func raceWriters(t *testing.T, h *hub, clk *clock, id string, state RequestState, a, b writer, concurrent bool) {
 	ctx := context.Background()
-	h, clk := reqHub(t)
-	h.hello(t, haCaller, haInst)
-	h.request(t, "r1", "homeassistant")
+	clk.set(t0)
+	h.request(t, id, "homeassistant")
 	var token string
 	switch state {
 	case ReqDelivered:
-		if _, err := h.svc.st.MarkDelivered(ctx, "r1", 0, t0); err != nil {
+		if _, err := h.svc.st.MarkDelivered(ctx, id, 0, fromStates(trDeliver), t0); err != nil {
 			t.Fatal(err)
 		}
 	case ReqApproved:
-		h.exec(t, `UPDATE peer_requests SET state = 'approved' WHERE id = 'r1'`)
+		h.parkStep(t, id, testStep)
+		if _, err := h.decide(t, id, true); err != nil {
+			t.Fatal(err)
+		}
 	case ReqRunning:
-		token = h.claim(t, "r1", 0)
+		token = h.claim(t, id, 0)
 	}
-	// Late enough that every writer is eligible: the expiry is due and the
+	// Late enough that every writer is eligible: the deadline is due and the
 	// claim is older than the lease grace.
+	t.Cleanup(func() {
+		if r := h.req(t, id); !r.State.Terminal() {
+			if _, err := h.svc.Cancel(ctx, homelab, id); err != nil {
+				t.Errorf("cleanup cancel %s: %v", id, err)
+			}
+		}
+	})
 	if state == ReqRunning {
 		clk.set(t0.Add(runExpiry))
 	} else {
@@ -592,24 +617,24 @@ func raceWriters(t *testing.T, state RequestState, a, b writer, concurrent bool)
 		for k, w := range []writer{a, b} {
 			wg.Go(func() {
 				<-start
-				wins[k] = w.run(ctx, h, now, token)
+				wins[k] = w.run(ctx, h, id, now, token)
 			})
 		}
 		close(start)
 		wg.Wait()
 	} else {
-		wins[0] = a.run(ctx, h, now, token)
-		wins[1] = b.run(ctx, h, now, token)
+		wins[0] = a.run(ctx, h, id, now, token)
+		wins[1] = b.run(ctx, h, id, now, token)
 	}
 	if wins[0] == wins[1] {
 		t.Fatalf("wins %s=%v %s=%v, want exactly one", a.name, wins[0], b.name, wins[1])
 	}
-	r := h.req(t, "r1")
+	r := h.req(t, id)
 	want := 0
 	if r.State.Terminal() {
 		want = 1
 	}
-	if ms := h.results(t, "r1"); len(ms) != want {
+	if ms := h.results(t, id); len(ms) != want {
 		t.Fatalf("state %s with %d result messages", r.State, len(ms))
 	}
 }
@@ -627,7 +652,7 @@ func TestGateUnverifiedHelloFailsQueuedRequests(t *testing.T) {
 	h.request(t, "r1", "homeassistant")
 	h.request(t, "r2", "homeassistant")
 	h.request(t, "r3", "homeassistant")
-	if ok, err := h.svc.st.MarkDelivered(ctx, "r2", 0, t0.Add(-time.Second)); err != nil || !ok {
+	if ok, err := h.svc.st.MarkDelivered(ctx, "r2", 0, fromStates(trDeliver), t0.Add(-time.Second)); err != nil || !ok {
 		t.Fatalf("mark r2 delivered: %v %v", ok, err)
 	}
 	h.claim(t, "r3", 0)
@@ -691,10 +716,10 @@ func (p *stubPrompter) SendPrompt(_ context.Context, r Request) (string, error) 
 	return "prompt-" + r.ID, nil
 }
 
-func (p *stubPrompter) Withdraw(_ context.Context, r Request) {
+func (p *stubPrompter) Withdraw(_ context.Context, r Request, reason WithdrawReason) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.withdrawn = append(p.withdrawn, r.ID+":"+r.PromptID)
+	p.withdrawn = append(p.withdrawn, r.ID+":"+r.PromptID+":"+string(reason))
 }
 
 func TestCancelWithdrawsPromptAndRacesPostResult(t *testing.T) {
@@ -721,8 +746,8 @@ func TestCancelWithdrawsPromptAndRacesPostResult(t *testing.T) {
 	pr.mu.Lock()
 	got := append([]string(nil), pr.withdrawn...)
 	pr.mu.Unlock()
-	if len(got) != 1 || got[0] != "r-park:prompt-r-park" {
-		t.Fatalf("withdrawn = %v, want [r-park:prompt-r-park]", got)
+	if len(got) != 1 || got[0] != "r-park:prompt-r-park:cancelled" {
+		t.Fatalf("withdrawn = %v, want [r-park:prompt-r-park:cancelled]", got)
 	}
 
 	// Concurrent Cancel vs PostResult race: exactly one wins, 1 result message.

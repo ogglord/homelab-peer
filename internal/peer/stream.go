@@ -256,7 +256,7 @@ func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emit
 		sub.s.markDelivered(ctx, r)
 		return emitRequest(r)
 	}
-	queued, err := sub.s.st.PushableRequests(ctx, sub.sub.host)
+	queued, err := sub.s.st.PushableRequests(ctx, sub.sub.host, fromStates(trDeliver))
 	if err != nil {
 		return err
 	}

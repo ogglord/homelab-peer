@@ -79,15 +79,16 @@ SELECT * FROM peer_messages ORDER BY seq DESC LIMIT ?;
 -- name: ListRecentPeerOutcomes :many
 SELECT * FROM peer_message_outcomes ORDER BY created_at DESC, sender, id LIMIT ?;
 
--- Requests. Every UPDATE below is one compare-and-set naming its from-states;
--- the transition table is in internal/peer/request.go. FinishPeerRequest is
--- the only statement that writes a terminal state.
+-- Requests. Every UPDATE below is one compare-and-set taking its
+-- from-states as a JSON array (from internal/peer/lifecycle.go; sqlc.slice
+-- mis-numbers parameters after it). FinishPeerRequest is the only statement
+-- that writes an ended state.
 
 -- A request as sent (waiting).
 -- name: InsertPeerRequest :exec
-INSERT INTO peer_requests (id, sender, target, text, repo, state, expires_at, parent_id, created_at, updated_at)
+INSERT INTO peer_requests (id, sender, target, text, repo, state, deadline_at, parent_id, created_at, updated_at)
 VALUES (sqlc.arg(id), sqlc.arg(sender), sqlc.arg(target), sqlc.arg(text), sqlc.narg(repo), sqlc.arg(state),
-        sqlc.arg(expires_at), sqlc.narg(parent_id), sqlc.arg(created_at), sqlc.arg(updated_at));
+        sqlc.arg(deadline_at), sqlc.narg(parent_id), sqlc.arg(created_at), sqlc.arg(updated_at));
 
 -- name: GetPeerRequest :one
 SELECT * FROM peer_requests WHERE id = ?;
@@ -98,24 +99,26 @@ SELECT * FROM peer_requests WHERE run_token_hash = ?;
 -- Requests a host's listener should be pushed, in arrival order.
 -- name: ListPushablePeerRequests :many
 SELECT * FROM peer_requests
-WHERE target = ? AND state IN ('waiting', 'approved')
+WHERE target = sqlc.arg(target) AND state IN (SELECT value FROM json_each(sqlc.arg(from_states)))
 ORDER BY created_at, id;
 
--- waiting|approved -> delivered, after a push. Keeps expires_at: waiting and
+-- waiting|approved -> delivered, after a push. Keeps deadline_at: waiting and
 -- delivered share one 24 h window, so a request bouncing between them never
 -- outlives it.
 -- name: MarkPeerRequestDelivered :execrows
 UPDATE peer_requests SET state = 'delivered', delivered_at = sqlc.arg(now), updated_at = sqlc.arg(now)
-WHERE id = sqlc.arg(id) AND attempt = sqlc.arg(attempt) AND state IN ('waiting', 'approved');
+WHERE id = sqlc.arg(id) AND attempt = sqlc.arg(attempt)
+  AND state IN (SELECT value FROM json_each(sqlc.arg(from_states)));
 
 -- delivered -> waiting (or approved, for an approved re-run, which is the
 -- only way a queued request has a round), for one host or all, when the
 -- push was not claimed: the host said hello again, was busy, its run ended,
--- or the claim timed out. Keeps expires_at.
+-- or the claim timed out. Keeps deadline_at.
 -- name: RequeuePeerRequests :many
 UPDATE peer_requests
 SET state = CASE WHEN approval_cycles = 0 THEN 'waiting' ELSE 'approved' END, updated_at = sqlc.arg(now)
-WHERE state = 'delivered' AND delivered_at <= sqlc.arg(delivered_before)
+WHERE state IN (SELECT value FROM json_each(sqlc.arg(from_states)))
+  AND delivered_at <= sqlc.arg(delivered_before)
   AND (target = sqlc.narg(target) OR sqlc.narg(target) IS NULL)
 RETURNING target;
 
@@ -124,9 +127,10 @@ RETURNING target;
 -- name: ClaimPeerRequest :execrows
 UPDATE peer_requests
 SET state = 'running', attempt = attempt + 1, instance = sqlc.arg(instance), run_token_hash = sqlc.arg(token_hash),
-    claimed_at = sqlc.arg(now), expires_at = sqlc.arg(expires_at), updated_at = sqlc.arg(now)
+    claimed_at = sqlc.arg(now), deadline_at = sqlc.arg(deadline_at), updated_at = sqlc.arg(now)
 WHERE peer_requests.id = sqlc.arg(id) AND peer_requests.target = sqlc.arg(target)
-  AND peer_requests.attempt = sqlc.arg(attempt) AND peer_requests.state IN ('waiting', 'delivered', 'approved')
+  AND peer_requests.attempt = sqlc.arg(attempt)
+  AND peer_requests.state IN (SELECT value FROM json_each(sqlc.arg(from_states)))
   AND NOT EXISTS (SELECT 1 FROM peer_requests r WHERE r.target = sqlc.arg(target) AND r.state = 'running');
 
 -- running -> parked at the run's attempt, instance and token: a new round,
@@ -140,8 +144,9 @@ SET state = 'parked', approval_cycles = approval_cycles + 1, park_kind = sqlc.ar
     fingerprint = sqlc.narg(fingerprint), park_reason = sqlc.narg(park_reason),
     park_grantable = sqlc.arg(park_grantable),
     spent_usd = MAX(spent_usd, CAST(sqlc.arg(spent_usd) AS REAL)), used_seconds = used_seconds + sqlc.arg(used_seconds),
-    expires_at = sqlc.arg(expires_at), updated_at = sqlc.arg(now), notified_at = NULL, prompt_id = NULL
-WHERE id = sqlc.arg(id) AND state = 'running' AND attempt = sqlc.arg(attempt) AND instance = sqlc.arg(instance)
+    deadline_at = sqlc.arg(deadline_at), updated_at = sqlc.arg(now), notified_at = NULL, prompt_id = NULL
+WHERE id = sqlc.arg(id) AND state IN (SELECT value FROM json_each(sqlc.arg(from_states)))
+  AND attempt = sqlc.arg(attempt) AND instance = sqlc.arg(instance)
   AND run_token_hash = sqlc.arg(token_hash);
 
 -- A run's result reports its cost and run time like a park does.
@@ -150,46 +155,47 @@ UPDATE peer_requests
 SET spent_usd = MAX(spent_usd, CAST(sqlc.arg(spent_usd) AS REAL)), used_seconds = used_seconds + sqlc.arg(used_seconds)
 WHERE id = sqlc.arg(id);
 
--- The only writer of terminal states. from_states (a JSON array; sqlc.slice
--- mis-numbers the parameters after it) and every non-null guard must hold:
--- the attempt and instance of a run, a due expiry, a claim older than a
--- lease cutoff.
+-- The only writer of ended states. from_states and every non-null guard must
+-- hold: the attempt and instance of a run, a due deadline, a claim older than
+-- a lease cutoff.
 -- name: FinishPeerRequest :execrows
 UPDATE peer_requests
 SET state = sqlc.arg(to_state), reason = sqlc.narg(reason), summary = sqlc.narg(summary),
-    expires_at = NULL, updated_at = sqlc.arg(now)
+    deadline_at = NULL, updated_at = sqlc.arg(now)
 WHERE id = sqlc.arg(id) AND state IN (SELECT value FROM json_each(sqlc.arg(from_states)))
   AND (attempt = sqlc.narg(attempt) OR sqlc.narg(attempt) IS NULL)
   AND (instance = sqlc.narg(instance) OR sqlc.narg(instance) IS NULL)
-  AND (expires_at <= sqlc.narg(due_by) OR sqlc.narg(due_by) IS NULL)
+  AND (deadline_at <= sqlc.narg(due_by) OR sqlc.narg(due_by) IS NULL)
   AND (claimed_at < sqlc.narg(claimed_before) OR sqlc.narg(claimed_before) IS NULL);
 
 -- name: ListPeerRequestsInState :many
 SELECT * FROM peer_requests WHERE target = ? AND state = ? ORDER BY created_at, id;
 
--- Non-terminal requests whose expiry is due.
+-- Non-ended requests whose deadline is due.
 -- name: ListDuePeerRequests :many
-SELECT * FROM peer_requests WHERE expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, id;
+SELECT * FROM peer_requests WHERE deadline_at IS NOT NULL AND deadline_at <= ? ORDER BY deadline_at, id;
 
 -- name: ListPeerHostsRunning :many
 SELECT DISTINCT target FROM peer_requests WHERE state = 'running' ORDER BY target;
 
--- Terminal requests past retention that no request still names as parent
+-- Ended requests past retention that no request still names as parent
 -- (parent_id restricts). Run until it deletes nothing to clear a chain.
 -- name: PrunePeerRequests :execrows
 DELETE FROM peer_requests
-WHERE peer_requests.state IN ('done', 'failed', 'denied', 'expired', 'cancelled') AND peer_requests.updated_at < sqlc.arg(cutoff)
+WHERE peer_requests.state IN (SELECT value FROM json_each(sqlc.arg(ended_states)))
+  AND peer_requests.updated_at < sqlc.arg(cutoff)
   AND peer_requests.id NOT IN (SELECT c.parent_id FROM peer_requests c WHERE c.parent_id IS NOT NULL);
 
 -- parked -> approved is a decision's compare-and-set on the round and
 -- fingerprint it was signed for; an approved limit park raises the
 -- allowance in the same statement. parked -> denied goes through
--- FinishPeerRequest like every terminal state.
+-- FinishPeerRequest like every ended state.
 -- name: ApprovePeerRequest :execrows
 UPDATE peer_requests
-SET state = 'approved', expires_at = sqlc.arg(expires_at), updated_at = sqlc.arg(now),
+SET state = 'approved', deadline_at = sqlc.arg(deadline_at), updated_at = sqlc.arg(now),
     allowance_usd = allowance_usd + sqlc.arg(add_usd), allowance_seconds = allowance_seconds + sqlc.arg(add_seconds)
-WHERE id = sqlc.arg(id) AND state = 'parked' AND approval_cycles = sqlc.arg(round) AND fingerprint = sqlc.arg(fingerprint);
+WHERE id = sqlc.arg(id) AND state IN (SELECT value FROM json_each(sqlc.arg(from_states)))
+  AND approval_cycles = sqlc.arg(round) AND fingerprint = sqlc.arg(fingerprint);
 
 -- A whole-request approval, in the transaction that approved its round:
 -- the request is granted from that round on (docs/whole-request-approval.md).
@@ -202,7 +208,8 @@ WHERE id = sqlc.arg(id) AND state = 'approved' AND approval_cycles = sqlc.arg(ro
 -- that signed it no longer decides.
 -- name: ClearPeerRequestGrants :execrows
 UPDATE peer_requests SET granted_round = NULL
-WHERE granted_round IS NOT NULL AND expires_at IS NOT NULL;
+WHERE granted_round IS NOT NULL
+  AND state IN (SELECT value FROM json_each(sqlc.arg(open_states)));
 
 -- Every parked request: an approver change moves each to a new round.
 -- name: ListParkedPeerRequests :many
