@@ -103,6 +103,11 @@ type PeerRequest struct {
 	RequireApproval    bool
 }
 
+type PeerRole struct {
+	Host string
+	Role string
+}
+
 type PeerThreadMessage struct {
 	ThreadID    string
 	Seq         int64

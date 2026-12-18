@@ -96,7 +96,7 @@ func TestLocalWhoIsSocket(t *testing.T) {
 	}
 
 	status, body = http.StatusOK, `{"Node":{"Name":"hemma-agent.tail.ts.net."}}`
-	if got, err := peerclient.LocalWhoIs(ctx, sock, "100.94.35.9"); err != nil || got != "hemma-agent.tail.ts.net" {
+	if got, err := peerclient.LocalWhoIs(ctx, sock, "100.94.35.9"); err != nil || got != "hemma-agent" {
 		t.Fatalf("Name fallback: got %q, %v", got, err)
 	}
 

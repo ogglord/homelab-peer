@@ -38,6 +38,8 @@ type hostStreams struct {
 	supportsRequireApproval bool
 	// version is the build commit the current instance's hello reported.
 	version string
+	// role and user are the caller's at its last hello (Caller).
+	role, user string
 	// description is the short line the current instance's hello reported.
 	description string
 	// dataAddr is the host's effective tailnet data address.
@@ -73,17 +75,18 @@ func newBroker(now func() time.Time) *broker {
 // already is, closing every stream of another instance, and records whether
 // it reported its gate unverified. It returns false when the instance is
 // older than the current one.
-func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description, dataAddr, connAddr string, data DataCaps) bool {
+func (b *broker) setInstance(c Caller, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description, dataAddr, connAddr string, data DataCaps) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	h := b.hosts[host]
+	h := b.hosts[c.Host]
 	if h == nil {
 		h = &hostStreams{subs: map[*sub]struct{}{}}
-		b.hosts[host] = h
+		b.hosts[c.Host] = h
 	} else if startedAt.Before(h.startedAt) {
 		return false
 	}
 	h.instance, h.startedAt, h.contact = instance, startedAt, b.now()
+	h.role, h.user = c.Role, c.User
 	h.gateUnverified, h.supportsRequireApproval = gateUnverified, supportsRequireApproval
 	h.version, h.description, h.dataAddr, h.connAddr, h.data = version, description, dataAddr, connAddr, data
 	for s := range h.subs {
@@ -206,13 +209,13 @@ func (b *broker) hostInfo(host string) (gateUnverified bool, version, dataAddr s
 }
 
 // hostSnapshot is the live in-memory state of host's listener.
-func (b *broker) hostSnapshot(host string) (up bool, contact time.Time, gateUnverified bool, version, description, dataAddr string, data DataCaps) {
+func (b *broker) hostSnapshot(host string) (up bool, contact time.Time, gateUnverified bool, version, description, dataAddr string, data DataCaps, role, user string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if h := b.hosts[host]; h != nil {
-		return len(h.subs) > 0, h.contact, h.gateUnverified, h.version, h.description, h.dataAddr, cloneDataCaps(h.data)
+		return len(h.subs) > 0, h.contact, h.gateUnverified, h.version, h.description, h.dataAddr, cloneDataCaps(h.data), h.role, h.user
 	}
-	return false, time.Time{}, false, "", "", "", DataCaps{}
+	return false, time.Time{}, false, "", "", "", DataCaps{}, "", ""
 }
 
 func (b *broker) connected(host string) bool {

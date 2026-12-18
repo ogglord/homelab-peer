@@ -26,6 +26,23 @@ func (d dbStore) Hello(ctx context.Context, host, instance string, startedAt, no
 	return n > 0, err
 }
 
+// PinRole checks c against its host name's pinned role, and pins the name
+// the first time (a trusted caller raises a limited name): a limited caller
+// for a name pinned trusted is ErrRoleMismatch.
+func (d dbStore) PinRole(ctx context.Context, c Caller) error {
+	pinned, err := d.s.Queries().GetPeerRole(ctx, c.Host)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	switch {
+	case pinned == peerdata.RoleTrusted && c.Role == peerdata.RoleLimited:
+		return ErrRoleMismatch
+	case pinned == c.Role || pinned == peerdata.RoleTrusted:
+		return nil
+	}
+	return d.s.Queries().PinPeerRole(ctx, store.PinPeerRoleParams{Host: c.Host, Role: c.Role})
+}
+
 func (d dbStore) Host(ctx context.Context, name string) (Host, bool, error) {
 	return getHost(ctx, d.s.Queries(), name)
 }

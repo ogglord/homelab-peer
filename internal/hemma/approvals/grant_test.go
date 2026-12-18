@@ -85,7 +85,7 @@ func newGrantEnv(t *testing.T) *grantEnv {
 		ha:     hubtest.Caller("homeassistant", "request", "status", "result"),
 		homel:  hubtest.Caller("homelab", "request", "status", "result"),
 	}
-	if _, err := svc.Hello(ctx, e.homel, peer.HelloIn{Instance: "homelab-1", StartedAt: time.Now()}); err != nil {
+	if _, err := svc.Hello(ctx, e.homel, peer.HelloIn{Instance: "homelab-1", StartedAt: time.Now(), SupportsRequireApproval: true}); err != nil {
 		t.Fatal(err)
 	}
 	return e

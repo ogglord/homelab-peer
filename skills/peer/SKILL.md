@@ -7,8 +7,9 @@ description: Ask another host's agent to do something, or send a status note, th
 
 The peer hub (the `peer` stack on homelab, tailnet node `homelab-hub`) is the
 only way across hosts: don't SSH to another host. `devbox` and `macbook` only
-send requests (never target them). What this host may send is on
-`peer doctor`'s capability line; the hub refuses the rest (`not_permitted`).
+send requests (never target them). This host's role is on `peer doctor`'s
+capability line: a limited host's threads park on every step outside the
+target's allow list, and it cannot send files with a request.
 Code and design: github.com/ogglord/homelab-peer.
 
 Hub: `--hub`, else `$PEER_HUB_URL`, else the address `peer service install`

@@ -525,6 +525,17 @@ func (q *Queries) GetPeerRequestByToken(ctx context.Context, runTokenHash *strin
 	return i, err
 }
 
+const getPeerRole = `-- name: GetPeerRole :one
+SELECT role FROM peer_roles WHERE host = ?
+`
+
+func (q *Queries) GetPeerRole(ctx context.Context, host string) (string, error) {
+	row := q.db.QueryRowContext(ctx, getPeerRole, host)
+	var role string
+	err := row.Scan(&role)
+	return role, err
+}
+
 const grantPeerRequest = `-- name: GrantPeerRequest :execrows
 UPDATE peer_requests SET granted_round = approval_cycles, granted_scope = 'thread'
 WHERE id = ?1 AND state = 'approved' AND approval_cycles = ?2
@@ -2001,6 +2012,22 @@ func (q *Queries) PeerHello(ctx context.Context, arg PeerHelloParams) (int64, er
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const pinPeerRole = `-- name: PinPeerRole :exec
+INSERT INTO peer_roles (host, role) VALUES (?, ?)
+ON CONFLICT (host) DO UPDATE SET role = 'trusted' WHERE excluded.role = 'trusted'
+`
+
+type PinPeerRoleParams struct {
+	Host string
+	Role string
+}
+
+// Pins a host name's role; it only rises (limited to trusted).
+func (q *Queries) PinPeerRole(ctx context.Context, arg PinPeerRoleParams) error {
+	_, err := q.db.ExecContext(ctx, pinPeerRole, arg.Host, arg.Role)
+	return err
 }
 
 const prunePeerMessages = `-- name: PrunePeerMessages :execrows

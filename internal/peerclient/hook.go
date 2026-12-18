@@ -432,6 +432,11 @@ func sendsRequest(tool string, input json.RawMessage) bool {
 		if j := slices.Index(rest, "send"); j >= 0 && slices.Contains(rest[j+1:], "request") {
 			return true
 		}
+		// peer reply continues another thread: with the run token stripped
+		// the hub takes it as the host's own.
+		if j := slices.Index(rest, "reply"); j >= 0 && !slices.Contains(rest[:j], "send") {
+			return true
+		}
 	}
 	return false
 }
@@ -456,8 +461,7 @@ const (
 	EnvParkFile     = "PEER_PARK_FILE"
 	EnvRunRules     = "PEER_RUN_RULES"
 	EnvApprovedStep = "PEER_APPROVED_STEP"
-	// EnvRequestSender is the host that sent the run's request; a request
-	// from UntrustedSender parks on every call outside the allow list.
+	// EnvRequestSender is the host that sent the run's request.
 	EnvRequestSender = "PEER_REQUEST_SENDER"
 	// EnvRequestGranted is "1" when the operator approved the run's whole
 	// request (docs/whole-request-approval.md): the untrusted-sender rule
@@ -465,8 +469,8 @@ const (
 	// for any other sender.
 	EnvRequestGranted = "PEER_REQUEST_GRANTED"
 	// EnvRequireApproval is "1" when the request was sent with
-	// --require-approval: the hook parks every call outside the allow list
-	// as for UntrustedSender, even when the sender is trusted.
+	// --require-approval or by a limited host: the hook parks every call
+	// outside the allow list (the untrusted-sender rule).
 	EnvRequireApproval = "PEER_REQUIRE_APPROVAL"
 	// EnvRequestParent is the request whose run sent this run's request,
 	// empty for a top-level request; a child run may not send requests.
@@ -477,11 +481,6 @@ const (
 	// recorded beside the park file (DeniedFile).
 	EnvParkObserve = "PEER_PARK_OBSERVE"
 )
-
-// UntrustedSender is the host whose requests park on every call outside the
-// allow list, without the classifier (R6): Home Assistant handles the most
-// untrusted input.
-const UntrustedSender = "homeassistant"
 
 // Park kinds (PeerPark.kind).
 const (
@@ -590,7 +589,8 @@ func (d Decision) Emit(stdout, stderr io.Writer) int {
 //     without it;
 //  2. the one call matching the approved step hash is allowed once;
 //  3. a call the allow list permits is allowed;
-//  4. in a request UntrustedSender sent, or one with EnvRequireApproval set,
+//  4. in a request with EnvRequireApproval set (a limited host's, or one
+//     sent with --require-approval),
 //     any other call is parked: recorded to the park file (the first park
 //     wins), reported to the hub when hub is set, and denied. The park is
 //     grantable unless the call may send a peer request (sendsRequest). Once
@@ -628,7 +628,9 @@ func Park(ctx context.Context, stdin io.Reader, env func(string) string, hub Hub
 	if rules.Permits(call.ToolName, call.ToolInput) {
 		return Decision{Permission: "allow", Reason: "on this host's allow list"}
 	}
-	if env(EnvRequestSender) != UntrustedSender && env(EnvRequireApproval) != "1" {
+	// shortcut: the sender name also parks until the policy names roles (a
+	// new listener under an old hub); drop it with the legacy capability.
+	if env(EnvRequireApproval) != "1" && env(EnvRequestSender) != "homeassistant" {
 		return Decision{}
 	}
 	sends := sendsRequest(call.ToolName, call.ToolInput)

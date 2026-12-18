@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"github.com/ogglord/homelab-peer/internal/hemma"
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 )
 
 func TestWholeThreadOffered(t *testing.T) {
 	t.Parallel()
 	base := Request{ID: "r1", Sender: "homeassistant", Target: "homelab", Text: "check the disks",
-		State: ReqParked, ParkKind: ParkStep, ParkGrantable: true, ParkedSeq: 1}
+		State: ReqParked, ParkKind: ParkStep, ParkGrantable: true, ParkedSeq: 1, RequireApproval: true}
 	msg1 := func(text string) []ThreadMessage {
 		return []ThreadMessage{{ThreadID: "r1", Seq: 1, Side: SideStarter, Text: text}}
 	}
@@ -32,7 +33,7 @@ func TestWholeThreadOffered(t *testing.T) {
 		"host with a newline":   func(r *Request, _ *[]ThreadMessage) { r.Target = "homelab\nx" },
 		"id of 65 characters":   func(r *Request, _ *[]ThreadMessage) { r.ID = at(65) },
 		"empty sender":          func(r *Request, _ *[]ThreadMessage) { r.Sender = "" },
-		"trusted sender":        func(r *Request, _ *[]ThreadMessage) { r.Sender = "homelab" },
+		"no require_approval":   func(r *Request, _ *[]ThreadMessage) { r.RequireApproval = false },
 		"non-ASCII target name": func(r *Request, _ *[]ThreadMessage) { r.Target = "hömelab" },
 		"tag characters":        func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check the disks\U000E0072\U000E006D" },
 		"zero-width space":      func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check\u200bthe disks" },
@@ -83,9 +84,9 @@ func TestWholeThreadOffered(t *testing.T) {
 	}
 }
 
-var haSender = caller(UntrustedSender, allKinds)
+var haSender = roleCaller("homeassistant", peerdata.RoleLimited)
 
-// haRequest sends thread id from Home Assistant (UntrustedSender) to homelab.
+// haRequest sends thread id from Home Assistant (a limited host) to homelab.
 func (h *hub) haRequest(t *testing.T, id string) {
 	t.Helper()
 	res, err := h.svc.Send(context.Background(), haSender, Send{ID: id, Kind: KindRequest, Target: "homelab", Text: "list add-ons"})
@@ -324,7 +325,7 @@ func TestApproverChangeClearsGrants(t *testing.T) {
 }
 
 // --require-approval records immutably on the hub row, gives a trusted sender
-// the same whole-thread offer and grant bounds as UntrustedSender, and fails
+// the same whole-thread offer and grant bounds as a limited host's, and fails
 // clearly instead of running silently when the target listener does not
 // advertise support.
 func TestRequireApprovalHubAndOldListener(t *testing.T) {

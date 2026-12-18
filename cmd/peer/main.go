@@ -31,6 +31,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1106,8 +1107,12 @@ func (e env) hosts(c *cli.Context) error {
 		} else if len(h.Data.Features) > 0 {
 			recv = "recv=no(" + strings.Join(h.Data.Features, ",") + ")"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\tgate=%s\tver=%s\tseen=%s\t%s\t%s\t%s\n",
-			h.Name, up, busy, h.Gate, ver, seen, data, recv, h.Description)
+		role := "role=" + cmp.Or(h.Role, "-")
+		if h.User != "" {
+			role += "(" + h.User + ")"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\tgate=%s\tver=%s\tseen=%s\t%s\t%s\t%s\n",
+			h.Name, up, busy, role, h.Gate, ver, seen, data, recv, h.Description)
 	}
 	_ = tw.Flush()
 	return nil
@@ -1280,7 +1285,7 @@ func (e env) listen(c *cli.Context) error {
 		Client: cl, Instance: peerclient.NewInstance(), StartedAt: time.Now(), Log: log,
 		Deliver: func(m peerclient.Message) error { return enc.Encode(m) },
 		OnHello: func(id peerclient.Identity) {
-			attrs := []any{"host", id.Host, "node", id.Node, "kinds", strings.Join(id.Kinds, ",")}
+			attrs := []any{"host", id.Host, "node", id.Node, "role", id.Role, "kinds", strings.Join(id.Kinds, ",")}
 			if id.DataAddr != "" {
 				attrs = append(attrs, "data_addr", id.DataAddr)
 			}

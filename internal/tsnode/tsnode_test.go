@@ -53,7 +53,7 @@ func TestCallerFromWhoIs(t *testing.T) {
 		{name: "empty computed name falls back to name", who: &apitype.WhoIsResponse{
 			Node:   &tailcfg.Node{Name: "laptop.tail1234.ts.net."},
 			CapMap: caps(grant),
-		}, wantNode: "laptop.tail1234.ts.net."},
+		}, wantNode: "laptop"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, err := callerFromWhoIs(tc.who)
@@ -71,6 +71,34 @@ func TestCallerFromWhoIs(t *testing.T) {
 				t.Fatalf("caller = %+v", c)
 			}
 		})
+	}
+}
+
+// A role entry: the node speaks for its machine name, and an untagged node
+// carries its user's login.
+func TestCallerFromWhoIsRole(t *testing.T) {
+	t.Parallel()
+	caps := tailcfg.PeerCapMap{peer.CapName: {`{"role":"trusted"}`}}
+	user := &tailcfg.UserProfile{LoginName: "owner@github"}
+	c, err := callerFromWhoIs(&apitype.WhoIsResponse{
+		Node: &tailcfg.Node{ComputedName: "macbook"}, UserProfile: user, CapMap: caps,
+	})
+	if err != nil || c.Host != "macbook" || c.Role != "trusted" || c.User != "owner@github" || !c.May(peer.KindRequest) {
+		t.Fatalf("untagged caller = %+v, %v", c, err)
+	}
+	c, err = callerFromWhoIs(&apitype.WhoIsResponse{
+		Node:        &tailcfg.Node{ComputedName: "homeassistant", Tags: []string{"tag:peer-limited"}},
+		UserProfile: &tailcfg.UserProfile{LoginName: "tagged-devices"},
+		CapMap:      tailcfg.PeerCapMap{peer.CapName: {`{"role":"limited"}`}},
+	})
+	if err != nil || c.Host != "homeassistant" || c.Role != "limited" || c.User != "" {
+		t.Fatalf("tagged caller = %+v, %v", c, err)
+	}
+	if _, err := callerFromWhoIs(&apitype.WhoIsResponse{
+		Node:   &tailcfg.Node{ComputedName: "x"},
+		CapMap: tailcfg.PeerCapMap{peer.CapName: {`{"role":"trusted"}`, `{"role":"limited"}`}},
+	}); !errors.Is(err, peer.ErrNoCapability) {
+		t.Fatalf("two roles: %v", err)
 	}
 }
 

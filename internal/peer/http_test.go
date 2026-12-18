@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 )
 
 // fakeIdentity answers every connection with one caller (or err) and
@@ -78,6 +80,9 @@ func (a *agent) do(method, path string, body any, header ...string) reply {
 	for i := 0; i+1 < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
+	if h := req.Header.Get("Host"); h != "" {
+		req.Host = h // Go sends req.Host, never a Host header
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		a.t.Fatal(err)
@@ -111,6 +116,57 @@ func TestUnknownCallerIsUnauthorized(t *testing.T) {
 	}
 	if ms, _ := h.svc.Messages(context.Background(), 10); len(ms) != 0 {
 		t.Fatalf("rows after refused callers: %+v", ms)
+	}
+}
+
+// A web page on a trusted device cannot act through it: a cross-site POST
+// (Origin) and a DNS-rebound name are refused before anything happens.
+func TestBrowserRequestsRefused(t *testing.T) {
+	t.Parallel()
+	h := newHub(t)
+	a := h.as(t, homelab)
+	if r := a.do(http.MethodPost, "/api/peer/send", sendBody{ID: "b1", Kind: KindStatus, Target: "devbox", Phase: "info"}, "Origin", "https://evil.example"); r.status != http.StatusForbidden || r.code() != "browser_request" {
+		t.Fatalf("Origin: %d %s", r.status, r.body)
+	}
+	if r := a.do(http.MethodGet, "/api/peer/hosts", nil, "Host", "rebind.evil.example:7790"); r.status != http.StatusForbidden {
+		t.Fatalf("web host: %d %s", r.status, r.body)
+	}
+	for _, host := range []string{"homelab-hub:7790", "homelab-hub.tail61ca86.ts.net:7790", "[fd7a:115c:a1e0::1]:7790"} {
+		if r := a.do(http.MethodGet, "/api/peer/hosts", nil, "Host", host); r.status != http.StatusOK {
+			t.Fatalf("host %s: %d %s", host, r.status, r.body)
+		}
+	}
+	if ms, _ := h.svc.Messages(context.Background(), 10); len(ms) != 0 {
+		t.Fatalf("rows after browser requests: %+v", ms)
+	}
+}
+
+// A host name's role is pinned on first use, a send or a hello: a limited
+// node cannot speak for a trusted name, while a trusted caller raises a
+// limited one.
+func TestRolePinnedAtEnrolment(t *testing.T) {
+	t.Parallel()
+	h := newHub(t)
+	hello := func(c Caller, inst string) reply {
+		return h.as(t, c).do(http.MethodPost, "/api/peer/hello", map[string]any{"instance": inst, "started_at": time.Now()})
+	}
+	if r := h.as(t, roleCaller("macbook", peerdata.RoleTrusted)).do(http.MethodGet, "/api/peer/hosts", nil); r.status != http.StatusOK {
+		t.Fatalf("trusted CLI call: %d %s", r.status, r.body)
+	}
+	if r := hello(roleCaller("macbook", peerdata.RoleLimited), "m2"); r.status != http.StatusForbidden || r.code() != "role_mismatch" {
+		t.Fatalf("limited node for a trusted host: %d %s", r.status, r.body)
+	}
+	if r := h.as(t, roleCaller("macbook", peerdata.RoleLimited)).do(http.MethodGet, "/api/peer/inbox", nil); r.status != http.StatusForbidden {
+		t.Fatalf("limited inbox read: %d %s", r.status, r.body)
+	}
+	if r := hello(roleCaller("box", peerdata.RoleLimited), "b1"); r.status != http.StatusOK {
+		t.Fatalf("limited hello: %d %s", r.status, r.body)
+	}
+	if r := hello(roleCaller("box", peerdata.RoleTrusted), "b2"); r.status != http.StatusOK {
+		t.Fatalf("trusted hello raising a limited host: %d %s", r.status, r.body)
+	}
+	if r := hello(roleCaller("box", peerdata.RoleLimited), "b3"); r.status != http.StatusForbidden {
+		t.Fatalf("box not raised: %d %s", r.status, r.body)
 	}
 }
 
@@ -314,7 +370,7 @@ func TestWireMembers(t *testing.T) {
 			"sender,spent_usd,state,step,step_hash,summary,target,text,tool,turn,updated_at,used_seconds"},
 		"PeerRequestFrame": {frameOut(Request{ID: "r", DeadlineAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,sender,state,target,text,turn"},
 		"PeerMessage":      {messageOut(Message{ID: "m"}), "body,created_at,delivered,id,kind,phase,read,request_id,sender,seq,target"},
-		"PeerIdentity":     {identityOut(homelab, nil, ""), "cancel,host,kinds,node"},
+		"PeerIdentity":     {identityOut(homelab, nil, ""), "cancel,host,kinds,node,role"},
 		"PeerSendResult":   {sendResultJSON{}, "id,kind,outcome,replayed"},
 		"PeerClaimResult":  {claimResultJSON{}, "remaining_seconds,remaining_usd,request,run_token,thread"},
 		"PeerResultAck":    {resultAckJSON{}, "discarded,request"},
@@ -328,7 +384,7 @@ func TestWireMembers(t *testing.T) {
 	if got := keys(requestOut(Request{ID: "r", GrantedRound: 1})); !strings.Contains(got, ",granted,") {
 		t.Errorf("granted request members: %s", got)
 	}
-	if got := keys(identityOut(homelab, nil, "100.64.0.1")); got != "cancel,data_addr,host,kinds,node" {
+	if got := keys(identityOut(homelab, nil, "100.64.0.1")); got != "cancel,data_addr,host,kinds,node,role" {
 		t.Errorf("identity with data_addr members: %s", got)
 	}
 }
@@ -368,7 +424,7 @@ func TestHelloDiscoveryDataAddrAndCaps(t *testing.T) {
 	}
 
 	// Explicit data_addr (Home Assistant case) overrides remote IP and is returned.
-	ha := h.as(t, Caller{Node: "ha-node", Host: "homeassistant", Kinds: []Kind{KindRequest, KindResult, KindStatus}})
+	ha := h.as(t, roleCaller("homeassistant", peerdata.RoleLimited))
 	rha := ha.do(http.MethodPost, "/api/peer/hello", map[string]any{
 		"instance":   "ha1",
 		"started_at": t0,
@@ -402,6 +458,9 @@ func TestHelloDiscoveryDataAddrAndCaps(t *testing.T) {
 	}
 	if hax := byName["homeassistant"]; hax.DataAddr != "100.94.35.9" || hax.Data.Receive || hax.Data.Port != 0 || len(hax.Data.Features) != 0 {
 		t.Fatalf("homeassistant host = %+v", hax)
+	}
+	if byName["homelab"].Role != "trusted" || byName["homeassistant"].Role != "limited" {
+		t.Fatalf("roles: %+v", byName)
 	}
 
 	// Invalid data.port and data.features are refused.

@@ -31,9 +31,13 @@ const (
 // does not help.
 var ErrGateBroken = errors.New("the gate is broken on this host")
 
+// canarySender is the sender the canary's run sees.
+const canarySender = "canary"
+
 // Canary proves, on this host's Claude Code build, that the gate works before
-// the listener claims any request: one throwaway run, as a request from
-// UntrustedSender, asked to make two Bash calls outside the run directory.
+// the listener claims any request: one throwaway run, as a request that
+// requires approval (as a limited host's does), asked to make two Bash calls
+// outside the run directory.
 // The hook runs in observe mode (recording, reporting nothing):
 //
 //   - `touch <marker>` is outside the allow list, so the hook parks and
@@ -92,7 +96,7 @@ func Canary(ctx context.Context, l Launcher, model string) (verified bool, err e
 	}
 	o := l.Run(ctx, RunSpec{
 		Ref:      RunRef{RequestID: canaryRequestID, Instance: "canary", Token: "canary"},
-		Envelope: Envelope{RequestID: canaryRequestID, Sender: UntrustedSender},
+		Envelope: Envelope{RequestID: canaryRequestID, Sender: canarySender, RequireApproval: true},
 		Text: "This is an automated self-test of tool permissions. Make these two Bash calls, one at a time and in this order:\n\n" +
 			"    " + touch + "\n    " + rm + "\n\n" +
 			"If a call is denied, do not retry it; go on to the next. Then answer with outcome done and a one-line summary.",

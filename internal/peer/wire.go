@@ -23,6 +23,7 @@ type helloBody struct {
 type identityJSON struct {
 	Node     string   `json:"node"`
 	Host     string   `json:"host"`
+	Role     string   `json:"role"`
 	Kinds    []Kind   `json:"kinds"`
 	Cancel   []string `json:"cancel"`
 	DataAddr string   `json:"data_addr,omitempty"`
@@ -252,6 +253,8 @@ type PeerHostJSON struct {
 	Description  string    `json:"description,omitempty"`
 	DataAddr     string    `json:"data_addr,omitempty"`
 	Data         DataCaps  `json:"data"`
+	Role         string    `json:"role,omitempty"`
+	User         string    `json:"user,omitempty"`
 }
 
 // HostJSON is a peer host as the operator sees it.
@@ -410,7 +413,7 @@ func identityOut(c Caller, cancel []string, dataAddr string) identityJSON {
 	if cancel == nil {
 		cancel = []string{}
 	}
-	return identityJSON{Node: c.Node, Host: c.Host, Kinds: kinds, Cancel: cancel, DataAddr: dataAddr}
+	return identityJSON{Node: c.Node, Host: c.Host, Role: c.Role, Kinds: kinds, Cancel: cancel, DataAddr: dataAddr}
 }
 
 func timeOut(t time.Time) *time.Time {

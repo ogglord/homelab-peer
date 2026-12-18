@@ -89,7 +89,7 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 	if err != nil {
 		return HelloResult{}, err
 	}
-	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200), dataAddr, in.ConnAddr, data) {
+	if !ok || !s.broker.setInstance(c, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200), dataAddr, in.ConnAddr, data) {
 		return HelloResult{}, ErrSuperseded
 	}
 

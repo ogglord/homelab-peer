@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ogglord/homelab-peer/internal/peer"
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 	"tailscale.com/client/local"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
@@ -323,9 +324,9 @@ func callerFromWhoIs(who *apitype.WhoIsResponse) (peer.Caller, error) {
 	if err != nil {
 		return peer.Caller{}, fmt.Errorf("%w: %w", peer.ErrNoCapability, err)
 	}
-	name := who.Node.ComputedName
-	if name == "" {
-		name = who.Node.Name
+	c, err := peer.CallerFromCaps(peerdata.HostName(who.Node.ComputedName, who.Node.Name), entries)
+	if err == nil && !who.Node.IsTagged() && who.UserProfile != nil {
+		c.User = who.UserProfile.LoginName
 	}
-	return peer.CallerFromCaps(name, entries)
+	return c, err
 }

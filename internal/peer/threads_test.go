@@ -306,7 +306,7 @@ func TestThreadReplyWhileParkedSurvivesApprovalResume(t *testing.T) {
 	h.haRequest(t, "p-reply")
 
 	pr := h.parkGrantable(t, homelab, labInst, "p-reply", testStep, true)
-	hi, err := h.svc.Hello(ctx, homelab, HelloIn{Instance: labInst, StartedAt: clk.now(), Runs: []string{"p-reply"}})
+	hi, err := h.svc.Hello(ctx, homelab, HelloIn{Instance: labInst, StartedAt: clk.now(), Runs: []string{"p-reply"}, SupportsRequireApproval: true})
 	if err != nil || len(hi.Cancel) != 0 {
 		t.Fatalf("hello with parked thread: cancel=%v err=%v", hi.Cancel, err)
 	}

@@ -50,9 +50,15 @@ func (f *fakeTailnet) socket(t *testing.T) string {
 }
 
 func whoisBody(host string, kinds ...string) string {
-	caps := []peerdata.CapEntry{{Host: host, Kinds: kinds}}
+	return whoisCaps(host, peerdata.CapEntry{Host: host, Kinds: kinds})
+}
+
+// whoisRole is node with role towards this host: it speaks for its name.
+func whoisRole(node, role string) string { return whoisCaps(node, peerdata.CapEntry{Role: role}) }
+
+func whoisCaps(node string, caps ...peerdata.CapEntry) string {
 	b, _ := json.Marshal(map[string]any{
-		"Node":   map[string]any{"ComputedName": host, "Addresses": []string{"127.0.0.1/32"}},
+		"Node":   map[string]any{"ComputedName": node, "Addresses": []string{"127.0.0.1/32"}},
 		"CapMap": map[string]any{peerdata.CapName: caps},
 	})
 	return string(b)
@@ -151,7 +157,11 @@ func TestDataPortReceives(t *testing.T) {
 	if got := put(f, body); got != http.StatusNotFound {
 		t.Fatalf("another host than announced: %d, want 404", got)
 	}
-	tn.set(whoisBody("devbox", peerdata.KindDeliver))
+	tn.set(whoisRole("devbox", peerdata.RoleLimited))
+	if got := put(f, body); got != http.StatusNotFound {
+		t.Fatalf("a limited host's request file: %d, want 404", got)
+	}
+	tn.set(whoisRole("devbox", peerdata.RoleTrusted))
 	if got := put(f, body[:3]); got != http.StatusBadRequest {
 		t.Fatalf("short body: %d, want 400", got)
 	}
@@ -355,7 +365,7 @@ func TestResultFiles(t *testing.T) {
 
 	// The starter's side: received result files land in Results.
 	tn := &fakeTailnet{}
-	tn.set(whoisBody("homelab", peerdata.KindDeliver))
+	tn.set(whoisRole("homelab", peerdata.RoleLimited)) // a limited host may push result files
 	hub := &fakeHub{}
 	results := t.TempDir()
 	recv := &DataPlane{Client: hub.client(t), Results: results, WhoIsSocket: tn.socket(t)}

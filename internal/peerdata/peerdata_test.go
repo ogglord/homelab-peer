@@ -1,6 +1,7 @@
 package peerdata
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -60,5 +61,32 @@ func TestCombine(t *testing.T) {
 	}
 	if _, _, err := Combine(nil); err == nil {
 		t.Fatal("no entries combined")
+	}
+}
+
+func TestResolve(t *testing.T) {
+	t.Parallel()
+	p, err := Resolve("node804", []CapEntry{{Role: RoleTrusted}, {Host: "homelab", Kinds: []string{"deliver"}}})
+	if err != nil || p.Host != "node804" || p.Role != RoleTrusted || p.Legacy {
+		t.Fatalf("role = %+v %v", p, err)
+	}
+	p, err = Resolve("x", []CapEntry{{Host: "homeassistant", Kinds: []string{"deliver"}}})
+	if err != nil || p.Host != "homeassistant" || p.Role != RoleLimited || !p.Legacy {
+		t.Fatalf("legacy = %+v %v", p, err)
+	}
+	for name, entries := range map[string][]CapEntry{
+		"none":      nil,
+		"unknown":   {{Role: "admin"}},
+		"two roles": {{Role: RoleTrusted}, {Role: RoleLimited}},
+	} {
+		if _, err := Resolve("x", entries); !errors.Is(err, ErrNoCapability) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := Resolve("", []CapEntry{{Role: RoleTrusted}}); err == nil {
+		t.Error("no machine name accepted")
+	}
+	if HostName("", "devbox.tail1.ts.net.") != "devbox" || HostName("mac", "x.ts.net.") != "mac" {
+		t.Error("HostName")
 	}
 }

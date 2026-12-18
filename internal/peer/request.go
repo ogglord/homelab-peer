@@ -393,7 +393,9 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 	now := s.now()
 	r := Request{
 		ID: in.ID, Sender: c.Host, Target: in.Target, Text: in.Text, Repo: in.Repo, State: ReqWaiting,
-		Turn: 1, ParentID: parent, RequireApproval: in.RequireApproval,
+		// A limited host's threads always park on every call outside the
+		// target's allow list (the untrusted-sender rule).
+		Turn: 1, ParentID: parent, RequireApproval: in.RequireApproval || c.Role == peerdata.RoleLimited,
 		DeadlineAt: now.Add(QueueTTL), ClosesAt: now.Add(ThreadTTL), CreatedAt: now, UpdatedAt: now,
 	}
 	if len(in.Files) > 0 {
@@ -454,6 +456,15 @@ func (s *Service) Reply(ctx context.Context, c Caller, id, text, runToken string
 		}
 		runParent = run.ID
 	}
+	if c.Role == peerdata.RoleLimited {
+		// A thread the host started while trusted is not a limited host's
+		// to continue unparked.
+		if r, ok, err := s.st.Request(ctx, id); err != nil {
+			return Request{}, ThreadMessage{}, err
+		} else if ok && !r.RequireApproval {
+			return Request{}, ThreadMessage{}, ErrNotPermitted
+		}
+	}
 	return s.transitionReply(ctx, c.Host, id, text, runParent, s.now())
 }
 
@@ -461,7 +472,7 @@ func (s *Service) Reply(ctx context.Context, c Caller, id, text, runToken string
 // currently grantable-parked) untrusted/require-approval threads
 // (docs/threads.md:180-185).
 func validGrantedReplyText(r Request, text string) error {
-	if (r.Sender == UntrustedSender || r.RequireApproval) &&
+	if r.RequireApproval &&
 		(r.Granted() || (r.State == ReqParked && r.ParkGrantable)) &&
 		!hemma.PlainText(text) {
 		return invalid("in a thread approved whole, reply text must be plain text (every character visible) or start a new thread")

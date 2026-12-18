@@ -79,8 +79,8 @@ come from that talk:
   named, and only for the exact file the hub announced.
 - **Identity comes from the tailnet**, as on the hub today. The receiver runs
   WhoIs on each connection and reads the `ogglord.com/cap/peer` capability
-  that the tailnet policy gives the caller *towards this host*, with a new
-  kind, `deliver`. On the Home Assistant box, peer asks the add-on's own
+  that the tailnet policy gives the caller *towards this host*: its role
+  (`docs/peer-hub-tailnet-identity.md`). On the Home Assistant box, peer asks the add-on's own
   `tailscaled` with the full `127.0.0.1:<port>` it sees (section 3). No new
   keys, and no TLS on top of WireGuard.
 - **A file is bound to its request by its SHA-256.** The sender hashes its own
@@ -131,7 +131,7 @@ answer (`data_addr`).
 
 | Method and path | Who may call | What |
 | --- | --- | --- |
-| `PUT /v1/files/<thread id>/<seq>/<sha256>` | a caller with `deliver` whose push the hub announced to this host | the file; `Content-Length` must equal the announced size |
+| `PUT /v1/files/<thread id>/<seq>/<sha256>` | a caller with a role towards this host whose push the hub announced (a limited caller: result files only) | the file; `Content-Length` must equal the announced size |
 
 There is nothing else on the port: no reads, no listing, no names in paths, no
 directories. A file is addressed by (thread id, message seq, sha256) only
@@ -151,9 +151,9 @@ On every connection the receiving listener:
 2. **Capability.** Reads `CapMap["ogglord.com/cap/peer"]` from the answer.
    These entries come from grants whose `dst` is *this* host and whose `src`
    is the caller, so a host trusts only what the policy gives the caller
-   towards it. The entries are combined exactly as the hub combines them
-   (`peer.CallerFromCaps`, moved to a small package both sides can use): one
-   host name and its kinds. No entry, or no `deliver`, means `403`.
+   towards it. They resolve exactly as the hub resolves them
+   (`peerdata.Resolve`): the caller's machine name and its role. No entry
+   means `403`; a limited caller may push only result files.
 3. **Announcement.** Looks up (request id, sha256) in its own table of
    expected pushes. Only the hub fills that table, over the listener's
    existing authenticated event stream: "host `<sender>` at `<address>` will
@@ -250,95 +250,18 @@ requester's listener. It is cut (owner, 2026-12-17, `docs/scope.md`). The
 sender sees read receipts and short progress notes, which the hub carries
 today, and nothing else streams between hosts.
 
-## 2. The access-rule changes
+## 2. The access rules
 
-All of these are additions; nothing that exists changes. There is one grant
-per source host, because an app capability's value is the same for every
-source in a grant, and its `host` must name the source. Only the pairs that
-move data get a grant, and only one kind exists: `deliver`.
+**Replaced 2026-12-18 by the role model** (`docs/peer-hub-tailnet-identity.md`):
+four fixed grants give tags and the owner's own devices a role, and the host
+is the node's machine name. The per-host grants with a `deliver` kind that
+this section listed are gone. A trusted host may push to every peer host; a
+limited host (the Home Assistant box) pushes result files only, and only to
+trusted hosts.
 
-Do not use `tag:trusted` in these grants, because the router `gl-mt6000`
-carries it too. Use hosts aliases. `homelab` exists already. `devbox` and
-`macbook` are new aliases (`100.103.115.104` and `100.116.143.26` on
-2026-12-17). `macbook` must match the host name in the MacBook's existing hub
-grant.
-
-Phase 1, files with requests between devbox, homelab and the MacBook (the
-MacBook sends here; it starts receiving in phase 2):
-
-```diff
- "hosts": {
-   "homelab": "100.94.108.110",
-+  "devbox":  "100.103.115.104",
-+  "macbook": "100.116.143.26",
- },
- "grants": [
-   // … the existing hub grants (dst tag:homelab-hub, tcp:7790) unchanged …
-+
-+  // Peer data plane: a host's peer listener pushes files to
-+  // another host's peer listener on tcp:7791.
-+  { "src": ["devbox"], "dst": ["homelab"], "ip": ["tcp:7791"],
-+    "app": { "ogglord.com/cap/peer": [ { "host": "devbox", "kinds": ["deliver"] } ] } },
-+  { "src": ["homelab"], "dst": ["devbox"], "ip": ["tcp:7791"],
-+    "app": { "ogglord.com/cap/peer": [ { "host": "homelab", "kinds": ["deliver"] } ] } },
-+  { "src": ["macbook"], "dst": ["devbox", "homelab"], "ip": ["tcp:7791"],
-+    "app": { "ogglord.com/cap/peer": [ { "host": "macbook", "kinds": ["deliver"] } ] } },
- ]
-```
-
-Phase 2, files in results: the targets push to the requesters, so the MacBook
-becomes a receiver and the HA box pushes.
-
-```diff
--  { "src": ["devbox"], "dst": ["homelab"], "ip": ["tcp:7791"],
-+  { "src": ["devbox"], "dst": ["homelab", "macbook"], "ip": ["tcp:7791"],
-     "app": { "ogglord.com/cap/peer": [ { "host": "devbox", "kinds": ["deliver"] } ] } },
--  { "src": ["homelab"], "dst": ["devbox"], "ip": ["tcp:7791"],
-+  { "src": ["homelab"], "dst": ["devbox", "macbook"], "ip": ["tcp:7791"],
-     "app": { "ogglord.com/cap/peer": [ { "host": "homelab", "kinds": ["deliver"] } ] } },
-+  { "src": ["tag:ha-agent"], "dst": ["devbox", "homelab", "macbook"], "ip": ["tcp:7791"],
-+    "app": { "ogglord.com/cap/peer": [ { "host": "homeassistant", "kinds": ["deliver"] } ] } },
-```
-
-Phase 3, the HA box receives files: add the Hemma Agent add-on's own node,
-`tag:hemma-agent-ssh`, as a `dst` for the hosts that send it requests. Not
-`tag:ha-agent`: connections to the box's own address never reach the add-on
-(section 3). The grant opens `tcp:7791` only, because the same node is the
-add-on's SSH node.
-
-```diff
--  { "src": ["devbox"], "dst": ["homelab", "macbook"], "ip": ["tcp:7791"],
-+  { "src": ["devbox"], "dst": ["homelab", "macbook", "tag:hemma-agent-ssh"], "ip": ["tcp:7791"],
-     "app": { "ogglord.com/cap/peer": [ { "host": "devbox", "kinds": ["deliver"] } ] } },
--  { "src": ["homelab"], "dst": ["devbox", "macbook"], "ip": ["tcp:7791"],
-+  { "src": ["homelab"], "dst": ["devbox", "macbook", "tag:hemma-agent-ssh"], "ip": ["tcp:7791"],
-     "app": { "ogglord.com/cap/peer": [ { "host": "homelab", "kinds": ["deliver"] } ] } },
--  { "src": ["macbook"], "dst": ["devbox", "homelab"], "ip": ["tcp:7791"],
-+  { "src": ["macbook"], "dst": ["devbox", "homelab", "tag:hemma-agent-ssh"], "ip": ["tcp:7791"],
-     "app": { "ogglord.com/cap/peer": [ { "host": "macbook", "kinds": ["deliver"] } ] } },
-```
-
-Notes:
-
-- `tag:ha-agent` is the HA box's own node (the Tailscale add-on). The box's
-  pushes leave through it, so it is the `src` in phase 2. `tag:hemma-agent-ssh`
-  is the Hemma Agent add-on's own userspace node (`hemma-agent`,
-  `100.94.35.9`). It receives, so it is the `dst` in phase 3. Today its packet
-  filter lets in only the owner's MacBook, iPhone and desktop, on every port
-  (read 2026-12-17). devbox and homelab cannot see it until phase 3's grants.
-- The hub's grants, port 7790 and the stack manifest do not change.
-- The new kind means nothing to the hub. An old or new hub drops unknown kinds
-  (`CallerFromCaps`), and these grants never name the hub anyway.
-- If the policy has a broad rule that already opens `tcp:7791` between these
-  nodes, devbox, homelab and the MacBook are still safe, because without the
-  capability their listeners refuse. The same holds for the HA box, whose
-  listener reads the capability through the add-on's own node (section 3).
-  The owner's existing rule already lets the MacBook reach every port on
-  `hemma-agent`. Without `deliver` towards that node, the box's listener
-  refuses it.
-- Host firewalls: NixOS on `homelab` needs
-  `networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 7791 ]`
-  unless `tailscale0` is a trusted interface. Check devbox's nftables too.
+Host firewalls: NixOS on `homelab` needs
+`networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 7791 ]`
+unless `tailscale0` is a trusted interface. Check devbox's nftables too.
 
 ## 3. Hosts that cannot accept connections
 
@@ -555,7 +478,7 @@ owner's console and phone steps.
 - How the macOS firewall treats a `peer` binary from the Nix store, whose path
   changes on every update.
 - On the HA box: that `CapMap` from the add-on's own `tailscaled` carries
-  the `deliver` capability once a grant gives it (no grant does yet; the
+  the role capability once a grant gives it (no grant did on 2026-12-17; the
   test's WhoIs had an empty `CapMap`), and how fast a 32 MiB push goes
   through userspace networking. That inbound TCP reaches `127.0.0.1` and that
   WhoIs with `ip:port` names the caller were tested on 2026-12-17 (section 3).
@@ -607,8 +530,8 @@ plan left open:
   `failed: file_failed`; a turn that ends any other way while `receiving`
   sends a drop to both listeners, which delete their copies.
 - **Data port answers.** 404 for anything not announced to that caller
-  (unknown, another host, another address, expired), 403 without a tailnet
-  node or `deliver`, 400 for a wrong length or a cut transfer, 409 when the
+  (unknown, another host, another address, expired, or a request file from a
+  limited caller), 403 without a tailnet node or a role, 400 for a wrong length or a cut transfer, 409 when the
   same file is in flight, 503 over the concurrency limits or when WhoIs
   fails, 507 over the quarantine limit, 422 for other bytes than announced
   (deleted at once), 200 once the file is in the quarantine, again too.

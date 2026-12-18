@@ -7,6 +7,7 @@ package peerdata
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode"
@@ -18,14 +19,28 @@ import (
 // towards that host.
 const CapName = "ogglord.com/cap/peer"
 
-// KindDeliver is the capability kind that lets a node push files to a host's
-// data port. The hub ignores it.
+// Roles a capability entry may give a node (docs/peer-hub-tailnet-identity.md).
+// The policy maps tags and the owner's user to a role; the node's tailnet
+// machine name is the host it speaks for.
+const (
+	// RoleTrusted may do everything peer offers.
+	RoleTrusted = "trusted"
+	// RoleLimited's threads park on every call outside the target's allow
+	// list, it sends no files with its requests, and it pushes only result
+	// files (to trusted hosts, which the policy enforces).
+	RoleLimited = "limited"
+)
+
+// KindDeliver is the legacy capability kind that let a node push files to a
+// host's data port. The hub ignores it.
 const KindDeliver = "deliver"
 
-// CapEntry is one value of the peer capability, from one grant.
+// CapEntry is one value of the peer capability, from one grant: a role, or
+// (legacy, until the policy names roles) a host and its kinds.
 type CapEntry struct {
-	Host  string   `json:"host"`
-	Kinds []string `json:"kinds"`
+	Role  string   `json:"role,omitempty"`
+	Host  string   `json:"host,omitempty"`
+	Kinds []string `json:"kinds,omitempty"`
 }
 
 // MaxHost is the longest host name.
@@ -34,9 +49,62 @@ const MaxHost = 64
 // ErrNoCapability is a node with no usable peer capability entries.
 var ErrNoCapability = errors.New("no usable peer capability")
 
-// Combine unions the capability entries of one node: every entry must name
-// the same host. It returns that host and the sorted, unique kinds; unknown
-// kinds are kept (each side drops what it does not use).
+// Peer is who a node is to peer, from its capability entries.
+type Peer struct {
+	Host string
+	Role string
+	// Legacy: the entries named a host and kinds, not a role.
+	Legacy bool
+	Kinds  []string // legacy entries only
+}
+
+// Resolve says which host node (its tailnet machine name) speaks for and its
+// role. Every role entry must give the same, known role. A node with no role
+// entry falls back to the legacy entries (Combine), whose host
+// "homeassistant" is limited and every other host trusted.
+func Resolve(node string, entries []CapEntry) (Peer, error) {
+	var role string
+	for _, e := range entries {
+		switch {
+		case e.Role == "":
+			continue
+		case e.Role != RoleTrusted && e.Role != RoleLimited:
+			return Peer{}, fmt.Errorf("%w: unknown role %q", ErrNoCapability, e.Role)
+		case role != "" && role != e.Role:
+			return Peer{}, fmt.Errorf("%w: entries give different roles", ErrNoCapability)
+		}
+		role = e.Role
+	}
+	if role != "" {
+		if node == "" || len(node) > MaxHost {
+			return Peer{}, fmt.Errorf("%w: no valid machine name", ErrNoCapability)
+		}
+		return Peer{Host: node, Role: role}, nil
+	}
+	host, kinds, err := Combine(entries)
+	if err != nil {
+		return Peer{}, fmt.Errorf("%w: %w", ErrNoCapability, err)
+	}
+	role = RoleTrusted
+	if host == "homeassistant" {
+		role = RoleLimited
+	}
+	return Peer{Host: host, Role: role, Legacy: true, Kinds: kinds}, nil
+}
+
+// HostName is a node's machine name from WhoIs: its MagicDNS base name, else
+// the first label of its FQDN.
+func HostName(computedName, fqdn string) string {
+	if n := strings.TrimSuffix(computedName, "."); n != "" {
+		return n
+	}
+	n, _, _ := strings.Cut(fqdn, ".")
+	return n
+}
+
+// Combine unions the legacy capability entries of one node: every entry must
+// name the same host. It returns that host and the sorted, unique kinds;
+// unknown kinds are kept (each side drops what it does not use).
 func Combine(entries []CapEntry) (host string, kinds []string, err error) {
 	if len(entries) == 0 {
 		return "", nil, ErrNoCapability

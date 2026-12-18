@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ogglord/homelab-peer/internal/peerdata"
 	"github.com/ogglord/homelab-peer/internal/store"
 )
 
@@ -92,6 +94,15 @@ func caller(host string, kinds []Kind) Caller {
 	return c
 }
 
+// roleCaller is node with a role capability: it speaks for its name.
+func roleCaller(node, role string) Caller {
+	c, err := CallerFromCaps(node, []CapEntry{{Role: role}})
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
 var (
 	allKinds   = []Kind{KindRequest, KindResult, KindStatus}
 	homelab    = caller("homelab", allKinds)
@@ -124,6 +135,49 @@ func TestCallerFromCapsUnionsGrants(t *testing.T) {
 		if _, err := CallerFromCaps("n", entries); !errors.Is(err, ErrNoCapability) {
 			t.Errorf("%s: err = %v, want ErrNoCapability", name, err)
 		}
+	}
+}
+
+// A role gives every kind, whichever role; a limited host's threads require
+// approval and carry no files.
+func TestRoleCaller(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{peerdata.RoleTrusted, peerdata.RoleLimited} {
+		if c := roleCaller("macbook", role); c.Host != "macbook" || c.Role != role || !slices.Equal(c.Kinds, allKinds) {
+			t.Errorf("%s caller = %+v", role, c)
+		}
+	}
+	h, _ := reqHub(t)
+	ctx := context.Background()
+	ha := roleCaller("homeassistant", peerdata.RoleLimited)
+	if _, err := h.svc.Send(ctx, ha, Send{ID: "lim1", Kind: KindRequest, Target: "homelab", Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if r := h.req(t, "lim1"); !r.RequireApproval {
+		t.Fatalf("a limited host's thread: %+v", r)
+	}
+	f := peerdata.File{Name: "a", Size: 1, SHA256: strings.Repeat("a", 64)}
+	if _, err := h.svc.Send(ctx, ha, Send{ID: "lim2", Kind: KindRequest, Target: "homelab", Text: "x", Files: []peerdata.File{f}}); !errors.Is(err, ErrLimitedFiles) {
+		t.Fatalf("a limited host's files: %v", err)
+	}
+	// A run of its thread starts children that require approval too.
+	h.hello(t, homelab, labInst)
+	co, err := h.svc.Claim(ctx, homelab, "lim1", 0, labInst, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Send(ctx, homelab, Send{ID: "lim-child", Kind: KindRequest, Target: "devbox", Text: "y", RunToken: co.RunToken}); err != nil {
+		t.Fatal(err)
+	}
+	if !h.req(t, "lim-child").RequireApproval {
+		t.Fatal("a limited host's grandchild runs unparked")
+	}
+	// A limited node does not continue a thread its name started as trusted.
+	if _, err := h.svc.Send(ctx, roleCaller("macbook", peerdata.RoleTrusted), Send{ID: "tm", Kind: KindRequest, Target: "homelab", Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.svc.Reply(ctx, roleCaller("macbook", peerdata.RoleLimited), "tm", "more", ""); !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("limited reply on a trusted thread: %v", err)
 	}
 }
 

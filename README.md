@@ -8,8 +8,9 @@ that need a human wait for a signed approval from the operator's phone.
 
 - **Hub** (`peer-hub`, `cmd/peer-hub`): joins the tailnet as its own node
   `homelab-hub` (tag `tag:homelab-hub`) and serves the agent operations on
-  port 7790 of that node. Callers are identified by WhoIs and a tailnet
-  capability (`docs/peer-hub-tailnet-identity.md`). Requests park for a
+  port 7790 of that node. Callers are identified by WhoIs: a host is its
+  tailnet machine name, and the tailnet policy gives it a role, trusted or
+  limited (`docs/peer-hub-tailnet-identity.md`). Requests park for a
   signed approval from the enrolled phone through Hemma, a Home Assistant
   add-on that pushes to the phone. For a request from Home Assistant the
   phone may approve the whole request with one tap instead of each step
@@ -27,8 +28,9 @@ The hub carries no secret values between hosts.
 ## Get started
 
 1. Tailscale: an OAuth client with the Auth Keys write scope on
-   `tag:homelab-hub`, and grants in the tailnet policy that give each host's
-   node the peer capability (`docs/peer-hub-tailnet-identity.md`).
+   `tag:homelab-hub`, and the fixed grants in the tailnet policy that give
+   each tag, and the owner's own devices, a role
+   (`docs/peer-hub-tailnet-identity.md`).
 2. Pocket ID: a group for the operator (such as `peer-admins`) and an OIDC
    client with the callback URL `https://peer.<domain>/auth/callback`,
    allowed to that group.
@@ -114,8 +116,8 @@ binary once no run is in progress, so an update never kills a run.
 (at most 16, 32 MiB each, 64 MiB in all). The hub keeps only their names,
 sizes and SHA-256; the sending host's listener pushes the bytes to the
 target's listener on `tcp:7791` of its tailnet address, which accepts only
-what the hub announced, from the host the tailnet names, with the `deliver`
-capability the tailnet policy grants towards it
+what the hub announced, from the host the tailnet names, with a role the
+tailnet policy grants towards it; a limited host pushes result files only
 (`docs/p2p-data-plane.md`). A listener receives when it runs requests
 (`--claude`); the run finds the files under `.peer/in/<id>/1/`. A run can
 send files back the same way: what it leaves in `.peer/out/<id>/` goes to

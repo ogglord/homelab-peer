@@ -72,6 +72,7 @@ var (
 	ErrUnknownCaller  = errors.New("peer: caller identity could not be established")
 	ErrNoCapability   = errors.New("peer: caller has no peer capability")
 	ErrNotPermitted   = errors.New("peer: not permitted for this caller")
+	ErrRoleMismatch   = errors.New("peer: a limited node for a host name pinned trusted")
 	ErrSenderMismatch = errors.New("peer: sender does not match the caller's host")
 	ErrConflict       = errors.New("peer: message id reused with a different kind, target or request")
 	ErrSuperseded     = errors.New("peer: superseded by a newer listener instance")
@@ -255,6 +256,8 @@ type PeerHost struct {
 	Description  string
 	DataAddr     string
 	Data         DataCaps
+	Role         string // at the host's last hello since the hub started
+	User         string // the owner's login, for an untagged node
 }
 
 // PeerHosts returns every known host with its live listener state, busy flag,
@@ -274,7 +277,7 @@ func (s *Service) PeerHosts(ctx context.Context) ([]PeerHost, error) {
 	}
 	out := make([]PeerHost, 0, len(hosts))
 	for _, h := range hosts {
-		up, contact, gateUnverified, ver, desc, dataAddr, data := s.broker.hostSnapshot(h.Name)
+		up, contact, gateUnverified, ver, desc, dataAddr, data, role, user := s.broker.hostSnapshot(h.Name)
 		lastSeen := h.LastSeenAt
 		if contact.After(lastSeen) {
 			lastSeen = contact
@@ -298,6 +301,8 @@ func (s *Service) PeerHosts(ctx context.Context) ([]PeerHost, error) {
 			Description:  desc,
 			DataAddr:     dataAddr,
 			Data:         data,
+			Role:         role,
+			User:         user,
 		})
 	}
 	return out, nil
@@ -396,6 +401,8 @@ func (s *Service) Send(ctx context.Context, c Caller, in Send) (SendResult, erro
 			if parent, err = runRequestParent(r, in.Target); err != nil {
 				return SendResult{}, err
 			}
+			// A limited host's thread reaches no other host unparked.
+			in.RequireApproval = in.RequireApproval || r.RequireApproval
 		case in.RequestID == "":
 			in.RequestID = r.ID
 		case in.RequestID != r.ID:

@@ -26,7 +26,7 @@ func TestParkUnderGrant(t *testing.T) {
 	rules, _ := json.Marshal(r)
 	outside := hookCall("Bash", bashInput("git -C /srv/hemma log --oneline -5"))
 
-	env := hookEnv(t, string(rules), "", peerclient.UntrustedSender)
+	env := hookEnv(t, string(rules), "", "homeassistant")
 	hub := &countingHub{}
 	d := peerclient.Park(context.Background(), strings.NewReader(outside), func(k string) string { return env[k] }, hub)
 	rec, _ := peerclient.ReadPark(env[peerclient.EnvParkFile])
@@ -42,7 +42,7 @@ func TestParkUnderGrant(t *testing.T) {
 		"floor: approver route":         {hookCall("Bash", bashInput("wget -qO- http://h/api/peer/approvers")), "deny"},
 		"allow list":                    {hookCall("Read", json.RawMessage(`{"file_path":"/x"}`)), "allow"},
 	} {
-		env := hookEnv(t, string(rules), "", peerclient.UntrustedSender)
+		env := hookEnv(t, string(rules), "", "homeassistant")
 		env[peerclient.EnvRequestGranted] = "1"
 		if got, rec := park(t, tc.stdin, env); got.Permission != tc.want || rec != nil {
 			t.Errorf("granted, %s: %+v parked %+v, want %q and no park", name, got, rec, tc.want)
@@ -58,19 +58,20 @@ func TestParkUnderGrant(t *testing.T) {
 		"env -u PEER_RUN_TOKEN /root/.nix-profile/bin/peer send request --target devbox x",
 		"hostname && peer send --target devbox request x",
 		"PEER_X=1 \"peer\" send request x",
+		"env -u PEER_RUN_TOKEN peer reply other-thread 'go on'",
 	} {
-		env := hookEnv(t, string(rules), "", peerclient.UntrustedSender)
+		env := hookEnv(t, string(rules), "", "homeassistant")
 		env[peerclient.EnvRequestGranted] = "1"
 		if got, rec := park(t, hookCall("Bash", bashInput(cmd)), env); got.Permission != "deny" || rec != nil {
 			t.Errorf("granted, %q: %+v parked %+v, want a deny and no park", cmd, got, rec)
 		}
-		env = hookEnv(t, string(rules), "", peerclient.UntrustedSender)
+		env = hookEnv(t, string(rules), "", "homeassistant")
 		if got, rec := park(t, hookCall("Bash", bashInput(cmd)), env); got.Permission != "deny" || rec == nil || rec.Grantable {
 			t.Errorf("not granted, %q: %+v parked %+v, want a park that is not grantable", cmd, got, rec)
 		}
 	}
 	for _, cmd := range []string{"peer send reply --request r x", "peer show r1", "echo send request"} {
-		env := hookEnv(t, string(rules), "", peerclient.UntrustedSender)
+		env := hookEnv(t, string(rules), "", "homeassistant")
 		env[peerclient.EnvRequestGranted] = "1"
 		if got, rec := park(t, hookCall("Bash", bashInput(cmd)), env); got.Permission == "deny" || rec != nil {
 			t.Errorf("granted, %q: %+v parked %+v, want no park", cmd, got, rec)
@@ -78,7 +79,7 @@ func TestParkUnderGrant(t *testing.T) {
 	}
 
 	// Only "1" grants: anything else is no grant.
-	env = hookEnv(t, string(rules), "", peerclient.UntrustedSender)
+	env = hookEnv(t, string(rules), "", "homeassistant")
 	env[peerclient.EnvRequestGranted] = "true"
 	if got, rec := park(t, outside, env); got.Permission != "deny" || rec == nil {
 		t.Fatalf("PEER_REQUEST_GRANTED=true: %+v parked %+v", got, rec)
@@ -107,8 +108,8 @@ func TestRunGranted(t *testing.T) {
 	t.Parallel()
 	const text = "check the disks"
 	steps := []string{bash("hostname"), bash("git -C /srv log --oneline -5"), done}
-	ha := peerclient.Envelope{Sender: peerclient.UntrustedSender}
-	granted := peerclient.Envelope{Sender: peerclient.UntrustedSender, Granted: true}
+	ha := peerclient.Envelope{Sender: "homeassistant", RequireApproval: true}
+	granted := peerclient.Envelope{Sender: "homeassistant", RequireApproval: true, Granted: true}
 
 	h := newHarness(t, steps...)
 	o := h.runSpec(t, peerclient.RunSpec{Envelope: ha, Text: text})
@@ -192,17 +193,9 @@ func TestRunWholeRequestApprovalLoop(t *testing.T) {
 	}
 }
 
-// The hub offers a whole-request approval only for the sender whose
-// requests the listener parks; the two constants must name the same host.
-func TestUntrustedSenderMatchesHub(t *testing.T) {
-	if peerclient.UntrustedSender != peer.UntrustedSender {
-		t.Fatalf("peerclient.UntrustedSender %q, peer.UntrustedSender %q", peerclient.UntrustedSender, peer.UntrustedSender)
-	}
-}
-
-// --require-approval makes a trusted sender (devbox) park on every call
-// outside the allow list just like UntrustedSender, offers whole-request
-// approval, and can never loosen UntrustedSender.
+// --require-approval (which the hub also sets on a limited host's threads)
+// makes a sender park on every call outside the allow list and offers
+// whole-request approval; a sender's name alone parks nothing.
 func TestRequireApprovalHookAndLoop(t *testing.T) {
 	t.Parallel()
 	rulesJSON, _ := json.Marshal(peerclient.DefaultRules())
@@ -238,10 +231,12 @@ func TestRequireApprovalHookAndLoop(t *testing.T) {
 	if got, rec := park(t, hookCall("Bash", bashInput("peer send request --target ha x")), env); got.Permission != "deny" || rec != nil {
 		t.Fatalf("granted require-approval send-request: %+v parked %+v", got, rec)
 	}
-	// UntrustedSender still parks even when EnvRequireApproval is unset.
-	env = hookEnv(t, string(rulesJSON), "", peerclient.UntrustedSender)
+	// Until the policy names roles, the name homeassistant parks even
+	// without the flag (a new listener under an old hub).
+	env = hookEnv(t, string(rulesJSON), "", "homeassistant")
+	delete(env, peerclient.EnvRequireApproval)
 	if got, rec := park(t, outside, env); got.Permission != "deny" || rec == nil || !rec.Grantable {
-		t.Fatalf("untrusted sender without flag: %+v parked %+v", got, rec)
+		t.Fatalf("homeassistant without flag: %+v parked %+v", got, rec)
 	}
 
 	// End-to-end loop: devbox sends --require-approval (uptime, then df -h /),

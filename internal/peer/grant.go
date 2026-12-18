@@ -14,12 +14,6 @@ import (
 	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
-// UntrustedSender is the sender whose threads always park on every call
-// outside the allow list (peerclient.UntrustedSender; a test keeps the two
-// equal). Its threads, and threads explicitly marked RequireApproval, may be
-// approved whole.
-const UntrustedSender = "homeassistant"
-
 // toHemmaMsgs converts thread messages (filtered to seq <= maxSeq when
 // maxSeq > 0) to the hemma wire representation.
 func toHemmaMsgs(msgs []ThreadMessage, maxSeq int64) []hemma.ThreadMsg {
@@ -35,7 +29,8 @@ func toHemmaMsgs(msgs []ThreadMessage, maxSeq int64) []hemma.ThreadMsg {
 
 // WholeThreadOffered reports whether parked thread r with messages msgs may be
 // approved for the whole thread: a step park the listener marked grantable, on
-// a thread from UntrustedSender or marked RequireApproval with no grant yet,
+// a thread marked RequireApproval (every thread a limited host starts) with no
+// grant yet,
 // whose id, sender and host fit one line of the signed text and whose starter
 // messages (up to r.ParkedSeq when set) all fit uncut on the phone and are
 // PlainText.
@@ -43,7 +38,7 @@ func WholeThreadOffered(r Request, msgs []ThreadMessage) bool {
 	if r.State != ReqParked || r.ParkKind != ParkStep || !r.ParkGrantable || r.GrantedRound != 0 {
 		return false
 	}
-	if r.Sender != UntrustedSender && !r.RequireApproval {
+	if !r.RequireApproval {
 		return false
 	}
 	if !hemma.SignedToken(r.ID) || !hemma.SignedToken(r.Sender) || !hemma.SignedToken(r.Target) {

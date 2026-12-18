@@ -381,3 +381,11 @@ INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET valu
 
 -- name: DeleteMeta :exec
 DELETE FROM meta WHERE key = ?;
+
+-- name: GetPeerRole :one
+SELECT role FROM peer_roles WHERE host = ?;
+
+-- Pins a host name's role; it only rises (limited to trusted).
+-- name: PinPeerRole :exec
+INSERT INTO peer_roles (host, role) VALUES (?, ?)
+ON CONFLICT (host) DO UPDATE SET role = 'trusted' WHERE excluded.role = 'trusted';

@@ -59,6 +59,7 @@ type Hello struct {
 type Identity struct {
 	Node  string   `json:"node"`
 	Host  string   `json:"host"`
+	Role  string   `json:"role"`
 	Kinds []string `json:"kinds"`
 	// Cancel (hello only) lists the reported runs the hub no longer holds
 	// as running for this instance; the listener stops them.
@@ -537,6 +538,8 @@ type HostInfo struct {
 	Description  string    `json:"description,omitempty"`
 	DataAddr     string    `json:"data_addr,omitempty"`
 	Data         DataCaps  `json:"data"`
+	Role         string    `json:"role,omitempty"`
+	User         string    `json:"user,omitempty"`
 }
 
 // Hosts returns every host known to the hub and its live listener state.

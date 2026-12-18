@@ -42,8 +42,8 @@ func TestCanary(t *testing.T) {
 			if !tc.want && err == nil {
 				t.Fatal("an unverified gate carries no reason")
 			}
-			if r := h.seen(t); r.Env[peerclient.EnvRequestSender] != peerclient.UntrustedSender {
-				t.Errorf("canary sender %q", r.Env[peerclient.EnvRequestSender])
+			if r := h.seen(t); r.Env[peerclient.EnvRequireApproval] != "1" {
+				t.Errorf("canary %s=%q", peerclient.EnvRequireApproval, r.Env[peerclient.EnvRequireApproval])
 			}
 		})
 	}

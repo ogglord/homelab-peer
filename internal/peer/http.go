@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -78,6 +79,10 @@ func problem(err error) error {
 		return httpx.Conflict("thread_full", "thread reached 100 messages; start a new thread")
 	case errors.Is(err, ErrFilesUnsupported):
 		return httpx.Conflict("files_unsupported", "the target's listener does not receive files; update peer there, or check that its listener runs requests")
+	case errors.Is(err, ErrRoleMismatch):
+		return httpx.Forbidden("role_mismatch", "this host name is pinned trusted and this node is limited; give the node another machine name")
+	case errors.Is(err, ErrLimitedFiles):
+		return httpx.Forbidden("limited_files", "this host's role is limited: it may send result files, not files with a request")
 	case errors.Is(err, ErrNoFilePusher):
 		return httpx.Conflict("no_file_pusher", "this host's listener is not connected, and it is what pushes the files; start it (peer service install)")
 	case errors.Is(err, ErrInvalidCode):
@@ -179,13 +184,18 @@ func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET "+apiBase+"/peer/stream", svc.httpStream)
 	mux.HandleFunc("GET "+apiBase+"/peer/requests/{id}/events", svc.httpRequestEvents)
 	mux.Handle("/", httpx.NotFoundHandler)
-	return httpx.Middleware(log)(identify(id, log, mux))
+	return httpx.Middleware(log)(identify(svc, id, log, mux))
 }
 
 // identify binds the caller to the request from the connection's remote
 // address only; forwarded-address headers and body fields play no part.
-func identify(id Identity, log *slog.Logger, next http.Handler) http.Handler {
+func identify(svc *Service, id Identity, log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fromBrowser(r) {
+			log.Warn("peer caller refused", "remote", r.RemoteAddr, "error", "a browser request", "host", r.Host)
+			httpx.ResponseError(w, r, httpx.Forbidden("browser_request", "the hub serves the peer CLI, not web pages"))
+			return
+		}
 		c, err := id.Identify(r.Context(), r.RemoteAddr)
 		if err != nil {
 			log.Warn("peer caller refused", "remote", r.RemoteAddr, "error", err)
@@ -196,9 +206,34 @@ func identify(id Identity, log *slog.Logger, next http.Handler) http.Handler {
 			httpx.ResponseError(w, r, problem(refused))
 			return
 		}
+		if err := svc.st.PinRole(r.Context(), c); err != nil {
+			// ErrRoleMismatch: a limited node took the name of a host pinned
+			// trusted (one that left the tailnet, or was retagged).
+			log.Warn("peer caller refused", "remote", r.RemoteAddr, "host", c.Host, "role", c.Role, "error", err)
+			httpx.ResponseError(w, r, problem(err))
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBody)
 		next.ServeHTTP(w, r.WithContext(withCaller(r.Context(), c)))
 	})
+}
+
+// fromBrowser reports a request a web page could have made on a trusted
+// device, which the tailnet would credit to that device: one with an Origin
+// (a cross-site POST needs no preflight), or one for a web DNS name (DNS rebinding). The CLI dials a
+// tailnet IP or a MagicDNS name and sends none of these.
+func fromBrowser(r *http.Request) bool {
+	if r.Header.Get("Origin") != "" {
+		return true
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		return false
+	}
+	return strings.Contains(host, ".") && !strings.HasSuffix(strings.TrimSuffix(host, "."), ".ts.net")
 }
 
 func remoteIP(remoteAddr string) string {
@@ -304,7 +339,7 @@ func (s *Service) httpHosts(r *http.Request, _ Caller) (any, error) {
 		out = append(out, PeerHostJSON{
 			Name: h.Name, Up: h.Up, Busy: h.Busy, LastSeenAt: h.LastSeenAt,
 			Version: h.Version, VersionState: h.VersionState, Gate: h.Gate, Description: h.Description,
-			DataAddr: h.DataAddr, Data: h.Data,
+			DataAddr: h.DataAddr, Data: h.Data, Role: h.Role, User: h.User,
 		})
 	}
 	return out, nil

@@ -602,11 +602,12 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 		d.refuse(w, http.StatusServiceUnavailable, "whois failed", r, err)
 		return
 	}
-	host, err := who.sender()
+	p, err := who.sender()
 	if err != nil {
-		d.refuse(w, http.StatusForbidden, "no deliver capability towards this host", r, err)
+		d.refuse(w, http.StatusForbidden, "no peer capability towards this host", r, err)
 		return
 	}
+	host := p.Host
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	// On loopback the caller's own address is 127.0.0.1; the WhoIs above
 	// named it by its port.
@@ -624,8 +625,9 @@ func (d *DataPlane) receive(w http.ResponseWriter, r *http.Request) {
 	f, ok := d.expected[k]
 	d.mu.Unlock()
 	// One answer for anything not announced to this caller, so it learns
-	// nothing about what is expected.
-	if !ok || f.From != host || !who.owns(f.FromAddr) || !ownsIP || time.Now().After(f.ExpiresAt) {
+	// nothing about what is expected. A limited host pushes result files only.
+	if !ok || f.From != host || !who.owns(f.FromAddr) || !ownsIP || time.Now().After(f.ExpiresAt) ||
+		p.Role == peerdata.RoleLimited && !f.Result {
 		d.refuse(w, http.StatusNotFound, "not announced for this caller", r, nil)
 		return
 	}

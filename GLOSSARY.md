@@ -9,8 +9,14 @@ another's to do a job, and the owner approves on the phone.
 
 **Host**:
 A machine on the tailnet that takes part in peer, known to the **Hub** by its
-tailnet identity.
+tailnet machine name, with a **Role**.
 _Avoid_: node, peer, machine
+
+**Role**:
+What a **Host** may do, given by the tailnet policy from its tag or its user:
+trusted, or limited (its **Threads** always **Park** outside the allow list,
+and it sends files only in results, only to trusted hosts).
+_Avoid_: kinds, level, trust
 
 **Hub**:
 The one place that decides who may do what, and when, and holds every

@@ -55,6 +55,7 @@ type File struct {
 var (
 	ErrFilesUnsupported = errors.New("peer: the target's listener does not receive files")
 	ErrNoFilePusher     = errors.New("peer: this host's listener is not connected to push the files")
+	ErrLimitedFiles     = errors.New("peer: a limited host sends no files with its requests")
 )
 
 // FileFrame is one file event on a listener's stream (event: file), sent to
@@ -110,6 +111,8 @@ func (s *Service) checkSendFiles(c Caller, in Send) error {
 		return invalid(err.Error())
 	}
 	switch {
+	case c.Role == peerdata.RoleLimited:
+		return ErrLimitedFiles
 	case in.Target == c.Host:
 		return invalid("a request with files must go to another host")
 	case !s.broker.receives(in.Target, FeatureFiles):

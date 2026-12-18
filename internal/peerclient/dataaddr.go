@@ -193,10 +193,7 @@ func parseWhoIs(raw []byte) (whoIsAnswer, error) {
 		return whoIsAnswer{}, errUnknownPeer
 	}
 	var w whoIsAnswer
-	w.Node = strings.TrimSuffix(res.Node.ComputedName, ".")
-	if w.Node == "" {
-		w.Node = strings.TrimSuffix(res.Node.Name, ".")
-	}
+	w.Node = peerdata.HostName(res.Node.ComputedName, res.Node.Name)
 	if w.Node == "" {
 		return whoIsAnswer{}, errors.New("whois returned empty node name")
 	}
@@ -216,17 +213,18 @@ func parseWhoIs(raw []byte) (whoIsAnswer, error) {
 }
 
 // sender is the one place the data plane decides from the policy who may push
-// here: the peer host the node pushes as, or an error when it may not. Keep
-// every capability check here, so a change of the policy model stays local.
-func (w whoIsAnswer) sender() (string, error) {
-	host, kinds, err := peerdata.Combine(w.Caps)
+// here: the peer host the node pushes as and its role, or an error when it
+// may not. Keep every capability check here, so a change of the policy model
+// stays local.
+func (w whoIsAnswer) sender() (peerdata.Peer, error) {
+	p, err := peerdata.Resolve(w.Node, w.Caps)
 	if err != nil {
-		return "", err
+		return peerdata.Peer{}, err
 	}
-	if !slices.Contains(kinds, peerdata.KindDeliver) {
-		return "", fmt.Errorf("%s gives %s no %q kind", peerdata.CapName, w.Node, peerdata.KindDeliver)
+	if p.Legacy && !slices.Contains(p.Kinds, peerdata.KindDeliver) {
+		return peerdata.Peer{}, fmt.Errorf("%s gives %s no %q kind", peerdata.CapName, w.Node, peerdata.KindDeliver)
 	}
-	return host, nil
+	return p, nil
 }
 
 // owns reports whether ip is one of the node's tailnet addresses.

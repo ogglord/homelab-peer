@@ -83,7 +83,7 @@ func (h *harness) runSpec(t *testing.T, spec peerclient.RunSpec) peerclient.Outc
 // allow list parks.
 func (h *harness) fromHA(t *testing.T, text string) peerclient.Outcome {
 	t.Helper()
-	return h.runSpec(t, peerclient.RunSpec{Envelope: peerclient.Envelope{Sender: peerclient.UntrustedSender}, Text: text})
+	return h.runSpec(t, peerclient.RunSpec{Envelope: peerclient.Envelope{Sender: "homeassistant", RequireApproval: true}, Text: text})
 }
 
 func (h *harness) seen(t *testing.T) fakeRecord {
@@ -395,7 +395,7 @@ func TestRunApprovedStepAllowedOnce(t *testing.T) {
 	approved := peerclient.StepHash("Bash", []byte(`{"command":"echo approved-step"}`))
 	h := newHarness(t, bash("echo approved-step"), bash("echo approved-step --and-more"), bash("echo approved-step"), done)
 	o := h.runSpec(t, peerclient.RunSpec{Text: "restart core", Envelope: peerclient.Envelope{
-		Sender: peerclient.UntrustedSender, ApprovedStep: approved, ApprovedStepText: `Bash {"command":"echo approved-step"}`,
+		Sender: "homeassistant", RequireApproval: true, ApprovedStep: approved, ApprovedStepText: `Bash {"command":"echo approved-step"}`,
 	}})
 	r := h.seen(t)
 	if len(r.Outputs) != 1 || r.Outputs[0] != "approved-step\n" {

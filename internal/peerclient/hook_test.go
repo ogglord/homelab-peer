@@ -107,7 +107,7 @@ func (h *countingHub) Park(_ context.Context, p peerclient.ParkPost) error {
 // hands them), the approved step, the sender and a park file.
 func hookEnv(t *testing.T, rules, approved, sender string) map[string]string {
 	t.Helper()
-	return map[string]string{
+	env := map[string]string{
 		peerclient.EnvRunRules:      rules,
 		peerclient.EnvApprovedStep:  approved,
 		peerclient.EnvRequestSender: sender,
@@ -117,6 +117,10 @@ func hookEnv(t *testing.T, rules, approved, sender string) map[string]string {
 		peerclient.EnvInstance:      "listen-x",
 		peerclient.EnvRunToken:      "tok",
 	}
+	if sender == "homeassistant" { // the limited host: the hub marks its threads require_approval
+		env[peerclient.EnvRequireApproval] = "1"
+	}
+	return env
 }
 
 // park runs the PreToolUse hook on one call and returns its decision and
