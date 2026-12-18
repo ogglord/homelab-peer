@@ -248,9 +248,6 @@ The suite stays fast and light (owner, 2026-12-18). `internal/peer` runs in
   claim authorises as one fact and clear it when used.
 - **The thread states** (`idle`, `closed`), by a table rebuild, as rows in
   the transition table.
-- **The allowance across turns.** The hub keeps `MAX(spent_usd)` of Claude's
-  cumulative session cost (`peer.sql:142,150`). A turn that starts a fresh
-  session restarts that at 0, so the hub would undercount.
 
 ## Not verified
 
