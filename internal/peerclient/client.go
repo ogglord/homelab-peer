@@ -33,6 +33,9 @@ type Hello struct {
 	// GateUnverified says the run gate's canary has not passed on this
 	// host, so the listener claims nothing.
 	GateUnverified bool `json:"gate_unverified,omitempty"`
+	// SupportsRequireApproval says this listener enforces per-request
+	// require_approval in its hook.
+	SupportsRequireApproval bool `json:"supports_require_approval,omitempty"`
 	// Version is the peer binary's build commit; the hub shows it per host.
 	Version string `json:"version,omitempty"`
 	// Description is a short line on what this host is for.
@@ -50,15 +53,16 @@ type Identity struct {
 }
 
 type Send struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	Sender    string `json:"sender,omitempty"`
-	Target    string `json:"target"`
-	Phase     string `json:"phase,omitempty"`
-	Body      string `json:"body,omitempty"`
-	Text      string `json:"text,omitempty"` // request only
-	Repo      string `json:"repo,omitempty"` // request only
-	RequestID string `json:"request_id,omitempty"`
+	ID              string `json:"id"`
+	Kind            string `json:"kind"`
+	Sender          string `json:"sender,omitempty"`
+	Target          string `json:"target"`
+	Phase           string `json:"phase,omitempty"`
+	Body            string `json:"body,omitempty"`
+	Text            string `json:"text,omitempty"`             // request only
+	Repo            string `json:"repo,omitempty"`             // request only
+	RequireApproval bool   `json:"require_approval,omitempty"` // request only
+	RequestID       string `json:"request_id,omitempty"`
 }
 
 type SendResult struct {
@@ -219,11 +223,6 @@ func (c *Client) Send(ctx context.Context, s Send) (SendResult, error) {
 	return r, c.doWith(ctx, http.MethodPost, "/peer/send", hdr, s, &r)
 }
 
-// SendRequestWithRepo sends a request for target to run in a named checkout.
-func (c *Client) SendRequestWithRepo(ctx context.Context, id, target, text, repo string) (SendResult, error) {
-	return c.Send(ctx, Send{ID: id, Kind: KindRequest, Target: target, Text: text, Repo: repo})
-}
-
 // Cancel cancels a non-terminal request sent by this host.
 func (c *Client) Cancel(ctx context.Context, id string) (Request, error) {
 	var r Request
@@ -260,7 +259,8 @@ type Request struct {
 	ClaimedAt        *time.Time `json:"claimed_at"`
 	ExpiresAt        *time.Time `json:"expires_at"`
 	NotifiedAt       *time.Time `json:"notified_at"`
-	Granted          bool       `json:"granted"` // whole request approved
+	Granted          bool       `json:"granted"`                    // whole request approved
+	RequireApproval  bool       `json:"require_approval,omitempty"` // parks every non-allow-listed call
 }
 
 // Request states the client acts on (PeerRequestState).

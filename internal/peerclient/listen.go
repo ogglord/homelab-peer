@@ -204,6 +204,7 @@ func (s *session) run(ctx context.Context, opened func()) error {
 		s.runs.flush(ctx)
 		hello.Runs = s.runs.active()
 		hello.GateUnverified = s.runs.unverified()
+		hello.SupportsRequireApproval = true
 	}
 	id, err := l.Client.Hello(ctx, hello)
 	if err != nil {

@@ -563,3 +563,25 @@ func TestSendRequestWithRepoFlag(t *testing.T) {
 		t.Fatalf("invalid repo succeeded: %+v", rBad)
 	}
 }
+
+func TestSendRequestWithRequireApprovalFlag(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	lab := h.Serve(homelabCaller)
+
+	r := peerCmd("", "--json", "--hub", lab.URL(), "send", "request", "--target", "homeassistant", "--require-approval", "--id", "req-ra", "run uptime")
+	if r.code != 0 {
+		t.Fatalf("send --require-approval: %+v", r)
+	}
+	rs := peerCmd("", "--json", "--hub", lab.URL(), "status", "req-ra")
+	if rs.code != 0 {
+		t.Fatalf("status json: %+v", rs)
+	}
+	if got := rs.json(t, rs.out)["request"].(map[string]any); got["require_approval"] != true {
+		t.Fatalf("request require_approval = %v, want true", got["require_approval"])
+	}
+	rt := peerCmd("", "--hub", lab.URL(), "status", "req-ra")
+	if rt.code != 0 || !strings.Contains(rt.out, "require approval: true") {
+		t.Fatalf("status text: %+v", rt)
+	}
+}

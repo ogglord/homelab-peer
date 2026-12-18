@@ -63,7 +63,7 @@ func (h *hub) request(t *testing.T, id, target string) {
 
 func (h *hub) hello(t *testing.T, c Caller, instance string, runs ...string) HelloResult {
 	t.Helper()
-	res, err := h.svc.Hello(context.Background(), c, HelloIn{Instance: instance, StartedAt: t0, Runs: runs})
+	res, err := h.svc.Hello(context.Background(), c, HelloIn{Instance: instance, StartedAt: t0, Runs: runs, SupportsRequireApproval: true})
 	if err != nil {
 		t.Fatalf("hello %s: %v", instance, err)
 	}

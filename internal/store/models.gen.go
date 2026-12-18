@@ -78,4 +78,5 @@ type PeerRequest struct {
 	DecidedFingerprint *string
 	DecidedScope       *string
 	DecidedDecision    *string
+	RequireApproval    bool
 }

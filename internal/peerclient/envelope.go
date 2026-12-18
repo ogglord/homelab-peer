@@ -27,11 +27,22 @@ type Envelope struct {
 	// (docs/whole-request-approval.md); the run's hook then lets the
 	// classifier judge its calls instead of parking each one.
 	Granted bool
+	// RequireApproval: the request parks on every call outside the allow
+	// list even when its sender is trusted, until approved whole.
+	RequireApproval bool
 }
 
 // grantedFlag is EnvRequestGranted's value.
 func (e Envelope) grantedFlag() string {
 	if e.Granted {
+		return "1"
+	}
+	return ""
+}
+
+// requireApprovalFlag is EnvRequireApproval's value.
+func (e Envelope) requireApprovalFlag() string {
+	if e.RequireApproval {
 		return "1"
 	}
 	return ""

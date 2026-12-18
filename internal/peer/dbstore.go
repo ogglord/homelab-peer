@@ -161,7 +161,7 @@ func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Reque
 		if err := q.InsertPeerRequest(ctx, store.InsertPeerRequestParams{
 			ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
 			State: string(r.State), DeadlineAt: msp(r.DeadlineAt), ParentID: optional(r.ParentID),
-			CreatedAt: now, UpdatedAt: now,
+			RequireApproval: r.RequireApproval, CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			return err
 		}
@@ -448,7 +448,7 @@ func requestFrom(r store.PeerRequest) Request {
 		CreatedAt: time.UnixMilli(r.CreatedAt), UpdatedAt: time.UnixMilli(r.UpdatedAt),
 		ParkKind: ParkKind(deref(r.ParkKind)), Fingerprint: deref(r.Fingerprint), ParkReason: deref(r.ParkReason),
 		SpentUSD: r.SpentUsd, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUsd, AllowanceSeconds: r.AllowanceSeconds,
-		ParkGrantable: r.ParkGrantable, GrantedRound: deref64(r.GrantedRound),
+		ParkGrantable: r.ParkGrantable, GrantedRound: deref64(r.GrantedRound), RequireApproval: r.RequireApproval,
 		DecidedRound: deref64(r.DecidedRound), DecidedFingerprint: deref(r.DecidedFingerprint),
 		DecidedScope: deref(r.DecidedScope), DecidedDecision: deref(r.DecidedDecision),
 	}

@@ -92,7 +92,7 @@ func Main(args []string) int {
 	rec := Record{Argv: args, Env: map[string]string{}}
 	for _, k := range []string{peerclient.EnvRunRules, peerclient.EnvRunToken, peerclient.EnvRequestID,
 		peerclient.EnvParkFile, peerclient.EnvRequestSender, peerclient.EnvRequestParent, peerclient.EnvApprovedStep,
-		peerclient.EnvRequestGranted} {
+		peerclient.EnvRequestGranted, peerclient.EnvRequireApproval} {
 		rec.Env[k] = os.Getenv(k)
 	}
 	var mu sync.Mutex

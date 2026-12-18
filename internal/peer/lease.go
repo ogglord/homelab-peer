@@ -22,12 +22,13 @@ type HelloResult struct {
 // HelloIn is a listener's hello. Runs is the lease report; GateUnverified
 // says the approval gate failed its canary, so the listener claims nothing.
 type HelloIn struct {
-	Instance       string
-	StartedAt      time.Time
-	Runs           []string
-	GateUnverified bool
-	Version        string // the listener's build commit
-	Description    string // short line on what this host is for; "" when unset
+	Instance                string
+	StartedAt               time.Time
+	Runs                    []string
+	GateUnverified          bool
+	SupportsRequireApproval bool
+	Version                 string // the listener's build commit
+	Description             string // short line on what this host is for; "" when unset
 }
 
 // Hello registers c's listener instance. The newest start wins: an instance
@@ -57,7 +58,7 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 	if err != nil {
 		return HelloResult{}, err
 	}
-	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.Version, Bounded(in.Description, 200)) {
+	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200)) {
 		return HelloResult{}, ErrSuperseded
 	}
 

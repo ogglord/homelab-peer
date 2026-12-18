@@ -195,3 +195,94 @@ func TestUntrustedSenderMatchesHub(t *testing.T) {
 		t.Fatalf("peerclient.UntrustedSender %q, peer.UntrustedSender %q", peerclient.UntrustedSender, peer.UntrustedSender)
 	}
 }
+
+// --require-approval makes a trusted sender (devbox) park on every call
+// outside the allow list just like UntrustedSender, offers whole-request
+// approval, and can never loosen UntrustedSender.
+func TestRequireApprovalHookAndLoop(t *testing.T) {
+	t.Parallel()
+	rulesJSON, _ := json.Marshal(peerclient.DefaultRules())
+	outside := hookCall("Bash", bashInput("uptime"))
+
+	// Trusted sender without EnvRequireApproval passes through to classifier.
+	env := hookEnv(t, string(rulesJSON), "", "devbox")
+	if got, rec := park(t, outside, env); got.Permission != "" || rec != nil {
+		t.Fatalf("trusted sender without flag: %+v parked %+v", got, rec)
+	}
+	// Only "1" enables it.
+	env = hookEnv(t, string(rulesJSON), "", "devbox")
+	env[peerclient.EnvRequireApproval] = "true"
+	if got, rec := park(t, outside, env); got.Permission != "" || rec != nil {
+		t.Fatalf("PEER_REQUIRE_APPROVAL=true: %+v parked %+v", got, rec)
+	}
+	// With EnvRequireApproval=1, trusted sender parks as grantable.
+	env = hookEnv(t, string(rulesJSON), "", "devbox")
+	env[peerclient.EnvRequireApproval] = "1"
+	if got, rec := park(t, outside, env); got.Permission != "deny" || rec == nil || !rec.Grantable {
+		t.Fatalf("trusted sender with PEER_REQUIRE_APPROVAL=1: %+v parked %+v", got, rec)
+	}
+	// Once granted, non-send calls pass through while send-request is denied.
+	env = hookEnv(t, string(rulesJSON), "", "devbox")
+	env[peerclient.EnvRequireApproval] = "1"
+	env[peerclient.EnvRequestGranted] = "1"
+	if got, rec := park(t, outside, env); got.Permission != "" || rec != nil {
+		t.Fatalf("granted require-approval call: %+v parked %+v", got, rec)
+	}
+	env = hookEnv(t, string(rulesJSON), "", "devbox")
+	env[peerclient.EnvRequireApproval] = "1"
+	env[peerclient.EnvRequestGranted] = "1"
+	if got, rec := park(t, hookCall("Bash", bashInput("peer send request --target ha x")), env); got.Permission != "deny" || rec != nil {
+		t.Fatalf("granted require-approval send-request: %+v parked %+v", got, rec)
+	}
+	// UntrustedSender still parks even when EnvRequireApproval is unset.
+	env = hookEnv(t, string(rulesJSON), "", peerclient.UntrustedSender)
+	if got, rec := park(t, outside, env); got.Permission != "deny" || rec == nil || !rec.Grantable {
+		t.Fatalf("untrusted sender without flag: %+v parked %+v", got, rec)
+	}
+
+	// End-to-end loop: devbox sends --require-approval (uptime, then df -h /),
+	// homelab's listener parks on uptime (grantable, WholeRequestOffered),
+	// whole-request approval runs both to done in one round.
+	devboxSender := hubtest.Caller("devbox", "request", "result", "status")
+	r := &runListener{hub: hubtest.New(t), outbox: t.TempDir(), logs: &syncBuffer{}, done: make(chan error, 1)}
+	r.ha = r.hub.Serve(homelabCaller)
+	h := newHarness(t, bash("uptime"), bash("df -h /"), done)
+	r.h = h
+	h.l.Log = nil
+	h.l.Env = append(h.l.Env, "FAKE_CLAUDE_CANARY_STEPS=["+strings.Join(canaryPass, ",")+"]")
+	ob, err := peerclient.OpenOutbox(r.outbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.l = &peerclient.Listener{
+		Client: client(t, r.ha), Instance: peerclient.NewInstance(), StartedAt: time.Now(),
+		Deliver: func(peerclient.Message) error { return nil },
+		Runs:    &peerclient.Runs{Launcher: *h.l, Outbox: ob, RunsDir: filepath.Join(t.TempDir(), peerclient.RunsDirName)},
+		Log:     slog.New(slog.NewTextHandler(r.logs, nil)), MinBackoff: 10 * time.Millisecond, MaxBackoff: 50 * time.Millisecond,
+	}
+	r.start(t)
+
+	if res, err := r.hub.Service().Send(context.Background(), devboxSender, peer.Send{
+		ID: "req-devbox-ra", Kind: peer.KindRequest, Target: "homelab",
+		Text: "Run uptime, then df -h /, and report both.", RequireApproval: true,
+	}); err != nil || res.State != peer.OutcomeStored {
+		t.Fatalf("send: %+v %v", res, err)
+	}
+	r.eventually(t, "the request to park", func() bool { return r.hub.Get("req-devbox-ra").State == peer.ReqParked })
+	parked := r.hub.Get("req-devbox-ra")
+	if !parked.RequireApproval || !parked.ParkGrantable || !peer.WholeRequestOffered(parked) || parked.Step != `Bash {"command":"uptime"}` {
+		t.Fatalf("park: %+v", parked)
+	}
+	if _, err := r.hub.Decide(parked, true, hemma.ScopeRequest); err != nil {
+		t.Fatal(err)
+	}
+	r.eventually(t, "the granted run to finish", func() bool { return r.hub.Get("req-devbox-ra").State.Terminal() })
+	got := r.hub.Get("req-devbox-ra")
+	rec := h.seen(t)
+	if got.State != peer.ReqDone || got.ApprovalCycles != 1 || !got.Granted() {
+		t.Fatalf("request %s cycles %d granted %v\nlog:\n%s", got.State, got.ApprovalCycles, got.Granted(), r.logs.String())
+	}
+	if rec.Env[peerclient.EnvRequireApproval] != "1" || rec.Env[peerclient.EnvRequestGranted] != "1" || len(rec.Outputs) != 2 || len(rec.Denied) != 0 {
+		t.Fatalf("granted run: env %+v outputs %q denied %q", rec.Env, rec.Outputs, rec.Denied)
+	}
+}

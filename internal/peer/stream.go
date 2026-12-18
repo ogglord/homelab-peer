@@ -32,6 +32,9 @@ type hostStreams struct {
 	contact time.Time
 	// gateUnverified is what the current instance's last hello reported.
 	gateUnverified bool
+	// supportsRequireApproval is true when the current instance's hello
+	// advertised enforcement of per-request --require-approval.
+	supportsRequireApproval bool
 	// version is the build commit the current instance's hello reported.
 	version string
 	// description is the short line the current instance's hello reported.
@@ -61,7 +64,7 @@ func newBroker(now func() time.Time) *broker {
 // already is, closing every stream of another instance, and records whether
 // it reported its gate unverified. It returns false when the instance is
 // older than the current one.
-func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified bool, version, description string) bool {
+func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.hosts[host]
@@ -71,7 +74,9 @@ func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnv
 	} else if startedAt.Before(h.startedAt) {
 		return false
 	}
-	h.instance, h.startedAt, h.contact, h.gateUnverified, h.version, h.description = instance, startedAt, b.now(), gateUnverified, version, description
+	h.instance, h.startedAt, h.contact = instance, startedAt, b.now()
+	h.gateUnverified, h.supportsRequireApproval = gateUnverified, supportsRequireApproval
+	h.version, h.description = version, description
 	for s := range h.subs {
 		if s.instance != instance {
 			b.closeLocked(h, s, ErrSuperseded)
@@ -120,6 +125,9 @@ func (b *broker) push(host string, it item) {
 	if h == nil {
 		return
 	}
+	if it.req != nil && it.req.RequireApproval && !h.supportsRequireApproval {
+		return
+	}
 	for s := range h.subs {
 		select {
 		case s.ch <- it:
@@ -136,6 +144,24 @@ func (b *broker) gateUnverified(host string) bool {
 	defer b.mu.Unlock()
 	h := b.hosts[host]
 	return h != nil && h.gateUnverified
+}
+
+// lacksRequireApproval reports whether host's current listener instance has
+// said hello without advertising require_approval support.
+func (b *broker) lacksRequireApproval(host string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.hosts[host]
+	return h != nil && !h.supportsRequireApproval
+}
+
+// supportsRequireApproval reports whether instance is host's current listener
+// instance and advertised require_approval support in its hello.
+func (b *broker) supportsRequireApproval(host, instance string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.hosts[host]
+	return h != nil && h.instance == instance && h.supportsRequireApproval
 }
 
 // hostInfo is what host's current listener instance reported in its hello:
@@ -253,6 +279,9 @@ func (sub *Subscription) Run(ctx context.Context, emit func(Message) error, emit
 	// races the mark; a push lost on the wire is requeued by the next hello
 	// or the claim timeout.
 	pushRequest := func(r Request) error {
+		if r.RequireApproval && !sub.s.broker.supportsRequireApproval(sub.sub.host, sub.sub.instance) {
+			return nil
+		}
 		sub.s.markDelivered(ctx, r)
 		return emitRequest(r)
 	}

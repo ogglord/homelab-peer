@@ -247,6 +247,7 @@ func (l *Launcher) Run(ctx context.Context, spec RunSpec) Outcome {
 		EnvRequestSender+"="+env.Sender,
 		EnvRequestParent+"="+env.Parent,
 		EnvRequestGranted+"="+env.grantedFlag(),
+		EnvRequireApproval+"="+env.requireApprovalFlag(),
 	)
 	if l.observe {
 		cmd.Env = append(cmd.Env, EnvParkObserve+"=1")

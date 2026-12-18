@@ -136,9 +136,11 @@ type Request struct {
 	ParkReason  string
 	// ParkGrantable: the current or last park may take a whole-request
 	// approval. GrantedRound is the round whose approval granted the whole
-	// request, 0 for none (grant.go).
-	ParkGrantable bool
-	GrantedRound  int64
+	// request, 0 for none (grant.go). RequireApproval forces the same
+	// per-step/whole-request phone gate even when the sender is trusted.
+	ParkGrantable   bool
+	GrantedRound    int64
+	RequireApproval bool
 	// Last applied decision on this request (single replay guard).
 	DecidedRound       int64
 	DecidedFingerprint string
@@ -291,7 +293,7 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 	now := s.now()
 	r := Request{
 		ID: in.ID, Sender: c.Host, Target: in.Target, Text: in.Text, Repo: in.Repo, State: ReqWaiting,
-		ParentID: parent, DeadlineAt: now.Add(QueueTTL), CreatedAt: now, UpdatedAt: now,
+		ParentID: parent, RequireApproval: in.RequireApproval, DeadlineAt: now.Add(QueueTTL), CreatedAt: now, UpdatedAt: now,
 	}
 	prev, existing, err := s.st.CreateRequest(ctx, r)
 	if err != nil {
@@ -310,9 +312,12 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 		}
 		return SendResult{ID: in.ID, Kind: KindRequest, State: OutcomeStored, Replayed: true}, nil
 	}
-	if s.broker.gateUnverified(r.Target) {
+	switch {
+	case s.broker.gateUnverified(r.Target):
 		s.failGateUnverified(ctx, r.ID)
-	} else {
+	case r.RequireApproval && s.broker.lacksRequireApproval(r.Target):
+		s.failUnsupportedRequireApproval(ctx, r.ID, r.Target)
+	default:
 		s.broker.publishRequest(r)
 	}
 	return SendResult{ID: in.ID, Kind: KindRequest, State: OutcomeStored}, nil
@@ -647,7 +652,8 @@ func (s *Service) pushQueued(ctx context.Context, host string) {
 		return
 	}
 	gate := s.broker.gateUnverified(host)
-	if !gate && !s.broker.connected(host) {
+	lacksReqAppr := s.broker.lacksRequireApproval(host)
+	if !gate && !lacksReqAppr && !s.broker.connected(host) {
 		return
 	}
 	reqs, err := s.st.PushableRequests(ctx, host, fromStates(trDeliver))
@@ -660,7 +666,31 @@ func (s *Service) pushQueued(ctx context.Context, host string) {
 			s.failGateUnverified(ctx, r.ID)
 			continue
 		}
+		if lacksReqAppr && r.RequireApproval {
+			if r.State == ReqWaiting {
+				s.failUnsupportedRequireApproval(ctx, r.ID, host)
+			}
+			continue
+		}
 		s.broker.publishRequest(r)
+	}
+}
+
+// failUnsupportedRequireApproval fails a waiting or delivered require_approval
+// request whose target's current listener did not advertise support for it.
+func (s *Service) failUnsupportedRequireApproval(ctx context.Context, id, host string) {
+	won, err := s.transitionFinish(ctx, trRejectGate, FinishSpec{
+		ID:      id,
+		To:      ReqFailed,
+		Reason:  FailGateUnverified,
+		Summary: "target listener does not support --require-approval; update peer on " + host,
+		Now:     s.now(),
+	})
+	switch {
+	case err != nil:
+		s.log.Warn("peer request: failing for unsupported require_approval failed", "request_id", id, "host", host, "error", err)
+	case won:
+		s.log.Info("peer request failed: target listener does not support require_approval", "request_id", id, "host", host)
 	}
 }
 

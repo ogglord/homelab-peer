@@ -218,6 +218,10 @@ func (s *Service) transitionClaim(ctx context.Context, c ClaimSpec) (transitionR
 			refused = ErrNotClaimable
 			return nil
 		}
+		if r.RequireApproval && !s.broker.supportsRequireApproval(c.Host, c.Instance) {
+			refused = ErrNotClaimable
+			return nil
+		}
 		deadline := c.Now.Add(time.Duration(r.RemainingSeconds())*time.Second + c.Grace)
 		won, err := claimRowTx(ctx, q, from, c, deadline)
 		if err != nil {

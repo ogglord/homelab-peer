@@ -5,12 +5,13 @@ import "time"
 // Wire types of the agent operations.
 
 type helloBody struct {
-	Instance       string    `json:"instance"`
-	StartedAt      time.Time `json:"started_at"`
-	Runs           []string  `json:"runs,omitempty"`
-	GateUnverified bool      `json:"gate_unverified,omitempty"`
-	Version        string    `json:"version,omitempty"`
-	Description    string    `json:"description,omitempty"`
+	Instance                string    `json:"instance"`
+	StartedAt               time.Time `json:"started_at"`
+	Runs                    []string  `json:"runs,omitempty"`
+	GateUnverified          bool      `json:"gate_unverified,omitempty"`
+	SupportsRequireApproval bool      `json:"supports_require_approval,omitempty"`
+	Version                 string    `json:"version,omitempty"`
+	Description             string    `json:"description,omitempty"`
 }
 
 type identityJSON struct {
@@ -21,15 +22,16 @@ type identityJSON struct {
 }
 
 type sendBody struct {
-	ID        string `json:"id"`
-	Kind      Kind   `json:"kind"`
-	Sender    string `json:"sender,omitempty"`
-	Target    string `json:"target"`
-	Phase     Phase  `json:"phase,omitempty"`
-	Body      string `json:"body,omitempty"`
-	RequestID string `json:"request_id,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Repo      string `json:"repo,omitempty"`
+	ID              string `json:"id"`
+	Kind            Kind   `json:"kind"`
+	Sender          string `json:"sender,omitempty"`
+	Target          string `json:"target"`
+	Phase           Phase  `json:"phase,omitempty"`
+	Body            string `json:"body,omitempty"`
+	RequestID       string `json:"request_id,omitempty"`
+	Text            string `json:"text,omitempty"`
+	Repo            string `json:"repo,omitempty"`
+	RequireApproval bool   `json:"require_approval,omitempty"`
 }
 
 type sendResultJSON struct {
@@ -137,6 +139,9 @@ type requestJSON struct {
 	// (docs/whole-request-approval.md); a listener's runs of it then skip
 	// the untrusted-sender rule.
 	Granted bool `json:"granted,omitempty"`
+	// RequireApproval: the request parks on every call outside the allow
+	// list even when its sender is trusted, until approved whole.
+	RequireApproval bool `json:"require_approval,omitempty"`
 }
 
 // requestFrameJSON is a pushed request (SSE event: request).
@@ -257,7 +262,7 @@ func requestOut(r Request) requestJSON {
 		NotifiedAt: timeOut(r.NotifiedAt), ParentID: optional(r.ParentID), Fingerprint: optional(r.Fingerprint),
 		ParkReason: optional(r.ParkReason), PromptID: optional(r.PromptID),
 		SpentUSD: r.SpentUSD, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUSD, AllowanceSeconds: r.AllowanceSeconds,
-		Granted: r.Granted(),
+		Granted: r.Granted(), RequireApproval: r.RequireApproval,
 	}
 	if r.ParkKind != "" {
 		k := r.ParkKind

@@ -19,7 +19,7 @@ this host's listener runs is fine.
 | Need | Command |
 | --- | --- |
 | See which hosts are up, busy, and what they do | `peer hosts` |
-| Another host's agent does something | `peer send request --target <host> [--repo <name>] --wait - <<'EOF'` … `EOF` |
+| Another host's agent does something | `peer send request --target <host> [--repo <name>] [--require-approval] --wait - <<'EOF'` … `EOF` |
 | Tell a host where something stands | `peer send status --target <host> --phase info\|started\|progress\|blocked\|done\|failed "<text>"` |
 | Follow a request live (exits 2 on park with `--return-on-park`) | `peer wait [--return-on-park] --timeout 5m <id>` |
 | Inspect a request's recorded status | `peer status <id>` |

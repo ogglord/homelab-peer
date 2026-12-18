@@ -13,20 +13,20 @@ import (
 	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
-// UntrustedSender is the sender whose requests park on every call outside
-// the allow list (peerclient.UntrustedSender; a test keeps the two equal).
-// Only its requests may be approved whole: a run of another sender's
-// request could mark its park grantable, but no listener rule would lift.
+// UntrustedSender is the sender whose requests always park on every call
+// outside the allow list (peerclient.UntrustedSender; a test keeps the two
+// equal). Its requests, and requests explicitly marked RequireApproval, may
+// be approved whole.
 const UntrustedSender = "homeassistant"
 
 // WholeRequestOffered reports whether parked request r may be approved for
 // the whole request: a step park the listener marked grantable, on a
-// request from UntrustedSender with no grant yet, whose id, sender and host
-// fit one line of the signed text and whose text the phone can show whole
-// and hash as the hub does.
+// request from UntrustedSender or marked RequireApproval with no grant yet,
+// whose id, sender and host fit one line of the signed text and whose text
+// the phone can show whole and hash as the hub does.
 func WholeRequestOffered(r Request) bool {
 	return r.State == ReqParked && r.ParkKind == ParkStep && r.ParkGrantable && r.GrantedRound == 0 &&
-		r.Sender == UntrustedSender &&
+		(r.Sender == UntrustedSender || r.RequireApproval) &&
 		hemma.SignedToken(r.ID) && hemma.SignedToken(r.Sender) && hemma.SignedToken(r.Target) &&
 		hemma.FitsPromptText(r.Text) && hemma.PlainText(r.Text)
 }

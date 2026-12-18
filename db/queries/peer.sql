@@ -86,9 +86,9 @@ SELECT * FROM peer_message_outcomes ORDER BY created_at DESC, sender, id LIMIT ?
 
 -- A request as sent (waiting).
 -- name: InsertPeerRequest :exec
-INSERT INTO peer_requests (id, sender, target, text, repo, state, deadline_at, parent_id, created_at, updated_at)
+INSERT INTO peer_requests (id, sender, target, text, repo, state, deadline_at, parent_id, require_approval, created_at, updated_at)
 VALUES (sqlc.arg(id), sqlc.arg(sender), sqlc.arg(target), sqlc.arg(text), sqlc.narg(repo), sqlc.arg(state),
-        sqlc.arg(deadline_at), sqlc.narg(parent_id), sqlc.arg(created_at), sqlc.arg(updated_at));
+        sqlc.arg(deadline_at), sqlc.narg(parent_id), sqlc.arg(require_approval), sqlc.arg(created_at), sqlc.arg(updated_at));
 
 -- name: GetPeerRequest :one
 SELECT * FROM peer_requests WHERE id = ?;

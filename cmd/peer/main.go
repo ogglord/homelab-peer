@@ -135,6 +135,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 							&cli.BoolFlag{Name: "wait", Usage: "wait for the outcome, as `peer wait`"},
 							&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "with --wait, how long to wait"},
 							&cli.BoolFlag{Name: "return-on-park", Usage: "with --wait, exit 2 as soon as the request parks for approval"},
+							&cli.BoolFlag{Name: "require-approval", Usage: "park on every call outside the allow list for phone approval, even from a trusted sender"},
 						},
 						Action: e.sendRequest,
 					},
@@ -383,7 +384,14 @@ func (e env) sendRequest(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.SendRequestWithRepo(c.Context, id, c.String("target"), text, c.String("repo"))
+	res, err := cl.Send(c.Context, peerclient.Send{
+		ID:              id,
+		Kind:            peerclient.KindRequest,
+		Target:          c.String("target"),
+		Text:            text,
+		Repo:            c.String("repo"),
+		RequireApproval: c.Bool("require-approval"),
+	})
 	if err != nil {
 		return fmt.Errorf("sending request %s: %w", id, err)
 	}
@@ -661,6 +669,9 @@ func (e env) status(c *cli.Context) error {
 	fmt.Fprintf(e.out, "request %s (%s -> %s)\n", r.ID, r.Sender, r.Target)
 	if r.Repo != nil && *r.Repo != "" {
 		fmt.Fprintf(e.out, "  repo:            %s\n", *r.Repo)
+	}
+	if r.RequireApproval {
+		fmt.Fprintf(e.out, "  require approval: true\n")
 	}
 	fmt.Fprintf(e.out, "  state:           %s\n", r.State)
 	fmt.Fprintf(e.out, "  attempts:        %d\n", r.Attempt)

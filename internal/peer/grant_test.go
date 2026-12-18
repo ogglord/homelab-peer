@@ -62,6 +62,17 @@ func TestWholeRequestOffered(t *testing.T) {
 	if !WholeRequestOffered(r) {
 		t.Error("exactly 4000 UTF-16 units and a 64-character id: not offered")
 	}
+	// A trusted sender with RequireApproval gets the same whole-request offer
+	// and PlainText / FitsPromptText checks as UntrustedSender.
+	trusted := base
+	trusted.Sender, trusted.RequireApproval = "devbox", true
+	if !WholeRequestOffered(trusted) {
+		t.Error("trusted sender with RequireApproval: not offered")
+	}
+	trusted.Text = "check\u200bthe disks"
+	if WholeRequestOffered(trusted) {
+		t.Error("trusted sender with RequireApproval and non-PlainText: offered")
+	}
 }
 
 var haSender = caller(UntrustedSender, allKinds)
@@ -282,5 +293,113 @@ func TestApproverChangeClearsGrants(t *testing.T) {
 	}
 	if r := h.req(t, "open"); r.Granted() {
 		t.Fatalf("open request had its grant restored by replay: %+v", r)
+	}
+}
+
+// --require-approval records immutably on the hub row, gives a trusted sender
+// the same whole-request offer and grant bounds as UntrustedSender, and fails
+// clearly instead of running silently when the target listener does not
+// advertise support.
+func TestRequireApprovalHubAndOldListener(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, clk := reqHub(t)
+	devbox := caller("devbox", allKinds)
+	h.hello(t, homelab, labInst)
+
+	// Status messages reject require_approval.
+	if _, err := h.svc.Send(ctx, devbox, Send{ID: "st-ra", Kind: KindStatus, Target: "homelab", Phase: "info", RequireApproval: true}); err == nil {
+		t.Fatal("status with RequireApproval accepted")
+	}
+
+	// Trusted sender with RequireApproval: stored on row, retry without flag
+	// cannot loosen it, park offers whole-request approval, grant applies.
+	if res, err := h.svc.Send(ctx, devbox, Send{ID: "ra1", Kind: KindRequest, Target: "homelab", Text: "run uptime then df -h /", RequireApproval: true}); err != nil || res.State != OutcomeStored {
+		t.Fatalf("send require_approval: %+v %v", res, err)
+	}
+	if res, err := h.svc.Send(ctx, devbox, Send{ID: "ra1", Kind: KindRequest, Target: "homelab", Text: "run uptime then df -h /", RequireApproval: false}); err != nil || !res.Replayed {
+		t.Fatalf("replay without flag: %+v %v", res, err)
+	}
+	if r := h.req(t, "ra1"); !r.RequireApproval || !requestOut(r).RequireApproval {
+		t.Fatalf("RequireApproval lost or omitted on wire: %+v", r)
+	}
+	parked := h.parkGrantable(t, homelab, labInst, "ra1", testStep, true)
+	if !WholeRequestOffered(parked) {
+		t.Fatalf("require_approval park not offered whole: %+v", parked)
+	}
+	approved, err := h.svc.ApplyDecision(ctx, defaultPhone.wholeDecision(t, parked, 1, stepHash, clk.now().Add(time.Minute)))
+	if err != nil || approved.State != ReqApproved || !approved.Granted() {
+		t.Fatalf("whole-request approve on require_approval: %+v %v", approved, err)
+	}
+	_, token, err := h.svc.Claim(ctx, homelab, "ra1", approved.Attempt, labInst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Send(ctx, homelab, Send{ID: "ra-child", Kind: KindRequest, Target: "devbox", Text: "x", RunToken: token}); !errors.Is(err, ErrGrantedRequest) {
+		t.Fatalf("granted require_approval run sent a child request: %v", err)
+	}
+
+	// Old listener (hello without supports_require_approval):
+	// 1. Queued while target is offline, then old listener connects -> fails clearly.
+	if res, err := h.svc.Send(ctx, devbox, Send{ID: "ra-queued", Kind: KindRequest, Target: "homeassistant", Text: "uptime", RequireApproval: true}); err != nil || res.State != OutcomeStored {
+		t.Fatalf("send queued require_approval: %+v %v", res, err)
+	}
+	if r := h.req(t, "ra-queued"); r.State != ReqWaiting {
+		t.Fatalf("offline target should stay waiting, got %+v", r)
+	}
+	// Normal HA request without RequireApproval stays claimable by an old listener.
+	h.request(t, "normal-old", "homeassistant")
+	if _, err := h.svc.Hello(ctx, haCaller, HelloIn{Instance: haInst, StartedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if r := h.req(t, "ra-queued"); r.State != ReqFailed || r.Reason != FailGateUnverified || !strings.Contains(r.Summary, "--require-approval") {
+		t.Fatalf("queued require_approval on old listener: %+v", r)
+	}
+	if r := h.req(t, "normal-old"); r.State != ReqWaiting {
+		t.Fatalf("normal request failed on old listener: %+v", r)
+	}
+	// 2. Sent while old listener is already connected -> fails immediately.
+	if _, err := h.svc.Send(ctx, devbox, Send{ID: "ra-live-old", Kind: KindRequest, Target: "homeassistant", Text: "uptime", RequireApproval: true}); err != nil {
+		t.Fatal(err)
+	}
+	if r := h.req(t, "ra-live-old"); r.State != ReqFailed || r.Reason != FailGateUnverified || !strings.Contains(r.Summary, "--require-approval") {
+		t.Fatalf("live require_approval on old listener: %+v", r)
+	}
+	// 3. Defense in depth: an approved require_approval request cannot be claimed
+	// after the target downgrades to an old listener.
+	h.hello(t, haCaller, "ha-new")
+	if _, err := h.svc.Send(ctx, devbox, Send{ID: "ra-down", Kind: KindRequest, Target: "homeassistant", Text: "uptime", RequireApproval: true}); err != nil {
+		t.Fatal(err)
+	}
+	pDown := h.parkGrantable(t, haCaller, "ha-new", "ra-down", testStep, true)
+	if _, err := h.svc.ApplyDecision(ctx, defaultPhone.stepDecision(t, "ra-down", 1, pDown.Fingerprint, hemma.DecisionApprove, clk.now().Add(time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Hello(ctx, haCaller, HelloIn{Instance: "ha-old-2", StartedAt: t0.Add(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.svc.Claim(ctx, haCaller, "ra-down", 1, "ha-old-2"); !errors.Is(err, ErrNotClaimable) {
+		t.Fatalf("old listener claimed approved require_approval request: %v", err)
+	}
+	// 4. An old listener's stream skips approved require_approval requests
+	// during replay while still receiving normal requests.
+	sub, err := h.svc.Subscribe(ctx, haCaller, "ha-old-2", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx, cancel := context.WithCancel(ctx)
+	var pushed []string
+	if err := sub.Run(sctx, func(Message) error { return nil }, func(r Request) error {
+		pushed = append(pushed, r.ID)
+		cancel()
+		return nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(pushed) != 1 || pushed[0] != "normal-old" {
+		t.Fatalf("old listener stream pushed %v, want [normal-old] only", pushed)
+	}
+	if r := h.req(t, "ra-down"); r.State != ReqApproved {
+		t.Fatalf("ra-down state changed on old listener stream: %+v", r)
 	}
 }

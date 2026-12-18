@@ -127,15 +127,16 @@ type Host struct {
 // Send is one message as a caller sends it. Sender is the body-supplied
 // sender, checked against the caller's host and otherwise ignored.
 type Send struct {
-	ID        string
-	Kind      Kind
-	Sender    string
-	Target    string
-	Phase     Phase
-	Body      string
-	RequestID string
-	Text      string // request only
-	Repo      string // request only: optional named checkout on target
+	ID              string
+	Kind            Kind
+	Sender          string
+	Target          string
+	Phase           Phase
+	Body            string
+	RequestID       string
+	Text            string // request only
+	Repo            string // request only: optional named checkout on target
+	RequireApproval bool   // request only: park on every call outside the allow list
 	// RunToken is the X-Peer-Run-Token of a message sent from a run.
 	RunToken string
 }
@@ -374,8 +375,8 @@ func (s *Service) Send(ctx context.Context, c Caller, in Send) (SendResult, erro
 	if err := validateCommon(in); err != nil {
 		return SendResult{}, err
 	}
-	if in.Kind != KindRequest && (in.Text != "" || in.Repo != "") {
-		return SendResult{}, invalid("text and repo are only allowed on a request")
+	if in.Kind != KindRequest && (in.Text != "" || in.Repo != "" || in.RequireApproval) {
+		return SendResult{}, invalid("text, repo and require_approval are only allowed on a request")
 	}
 	parent := ""
 	if in.RunToken != "" {

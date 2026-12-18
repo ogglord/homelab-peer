@@ -464,6 +464,10 @@ const (
 	// then no longer parks its calls, and the classifier judges them as
 	// for any other sender.
 	EnvRequestGranted = "PEER_REQUEST_GRANTED"
+	// EnvRequireApproval is "1" when the request was sent with
+	// --require-approval: the hook parks every call outside the allow list
+	// as for UntrustedSender, even when the sender is trusted.
+	EnvRequireApproval = "PEER_REQUIRE_APPROVAL"
 	// EnvRequestParent is the request whose run sent this run's request,
 	// empty for a top-level request; a child run may not send requests.
 	EnvRequestParent = "PEER_REQUEST_PARENT"
@@ -586,14 +590,14 @@ func (d Decision) Emit(stdout, stderr io.Writer) int {
 //     without it;
 //  2. the one call matching the approved step hash is allowed once;
 //  3. a call the allow list permits is allowed;
-//  4. in a request UntrustedSender sent, any other call is parked: recorded
-//     to the park file (the first park wins), reported to the hub when hub
-//     is set, and denied. The park is grantable unless the call may send a
-//     peer request (sendsRequest). Once the operator approved the whole
-//     request (EnvRequestGranted), the hook gives no decision instead (5),
-//     except that a call that may send a peer request is denied: a grant
-//     never reaches another request, and the hub refuses a granted run's
-//     request anyway;
+//  4. in a request UntrustedSender sent, or one with EnvRequireApproval set,
+//     any other call is parked: recorded to the park file (the first park
+//     wins), reported to the hub when hub is set, and denied. The park is
+//     grantable unless the call may send a peer request (sendsRequest). Once
+//     the operator approved the whole request (EnvRequestGranted), the hook
+//     gives no decision instead (5), except that a call that may send a peer
+//     request is denied: a grant never reaches another request, and the hub
+//     refuses a granted run's request anyway;
 //  5. otherwise the hook gives no decision, and auto mode's classifier
 //     judges the call under the host's policy (a block parks through
 //     ParkDenied).
@@ -624,7 +628,7 @@ func Park(ctx context.Context, stdin io.Reader, env func(string) string, hub Hub
 	if rules.Permits(call.ToolName, call.ToolInput) {
 		return Decision{Permission: "allow", Reason: "on this host's allow list"}
 	}
-	if env(EnvRequestSender) != UntrustedSender {
+	if env(EnvRequestSender) != UntrustedSender && env(EnvRequireApproval) != "1" {
 		return Decision{}
 	}
 	sends := sendsRequest(call.ToolName, call.ToolInput)

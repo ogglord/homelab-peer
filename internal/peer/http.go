@@ -196,8 +196,8 @@ func (s *Service) httpHello(r *http.Request, c Caller) (any, error) {
 		return nil, err
 	}
 	res, err := s.Hello(r.Context(), c, HelloIn{
-		Instance: b.Instance, StartedAt: b.StartedAt, Runs: b.Runs, GateUnverified: b.GateUnverified, Version: b.Version,
-		Description: b.Description,
+		Instance: b.Instance, StartedAt: b.StartedAt, Runs: b.Runs, GateUnverified: b.GateUnverified,
+		SupportsRequireApproval: b.SupportsRequireApproval, Version: b.Version, Description: b.Description,
 	})
 	if err != nil {
 		return nil, err
@@ -212,7 +212,8 @@ func (s *Service) httpSend(r *http.Request, c Caller) (any, error) {
 	}
 	res, err := s.Send(r.Context(), c, Send{
 		ID: b.ID, Kind: b.Kind, Sender: b.Sender, Target: b.Target, Phase: b.Phase, Body: b.Body,
-		RequestID: b.RequestID, Text: b.Text, Repo: b.Repo, RunToken: r.Header.Get("X-Peer-Run-Token"),
+		RequestID: b.RequestID, Text: b.Text, Repo: b.Repo, RequireApproval: b.RequireApproval,
+		RunToken: r.Header.Get("X-Peer-Run-Token"),
 	})
 	if err != nil {
 		return nil, err
