@@ -19,8 +19,10 @@ import (
 	"fmt"
 	"html/template"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,7 +86,13 @@ func Handler(svc *peer.Service, enrol http.Handler, o Options) (http.Handler, er
 		s.now = time.Now
 	}
 	s.tmpl, err = template.New("").Funcs(template.FuncMap{
-		"ago": s.ago, "stamp": s.stamp, "full": full, "short": short,
+		"ago": s.ago, "stamp": s.stamp, "full": full, "short": short, "join": strings.Join,
+		"hostPort": func(addr string, port int) string {
+			if port > 0 {
+				return net.JoinHostPort(addr, strconv.Itoa(port))
+			}
+			return addr
+		},
 	}).ParseFS(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, err

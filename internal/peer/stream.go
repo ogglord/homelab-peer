@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -39,8 +40,10 @@ type hostStreams struct {
 	version string
 	// description is the short line the current instance's hello reported.
 	description string
-	// dataAddr is the optional tailnet IPv4 reported by the HA add-on's tailscaled.
+	// dataAddr is the host's effective tailnet data address.
 	dataAddr string
+	// data is the data-plane capabilities reported in the current instance's hello.
+	data DataCaps
 }
 
 type sub struct {
@@ -66,7 +69,7 @@ func newBroker(now func() time.Time) *broker {
 // already is, closing every stream of another instance, and records whether
 // it reported its gate unverified. It returns false when the instance is
 // older than the current one.
-func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description, dataAddr string) bool {
+func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description, dataAddr string, data DataCaps) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.hosts[host]
@@ -78,7 +81,7 @@ func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnv
 	}
 	h.instance, h.startedAt, h.contact = instance, startedAt, b.now()
 	h.gateUnverified, h.supportsRequireApproval = gateUnverified, supportsRequireApproval
-	h.version, h.description, h.dataAddr = version, description, dataAddr
+	h.version, h.description, h.dataAddr, h.data = version, description, dataAddr, data
 	for s := range h.subs {
 		if s.instance != instance {
 			b.closeLocked(h, s, ErrSuperseded)
@@ -166,25 +169,30 @@ func (b *broker) supportsRequireApproval(host, instance string) bool {
 	return h != nil && h.instance == instance && h.supportsRequireApproval
 }
 
+func cloneDataCaps(d DataCaps) DataCaps {
+	d.Features = slices.Clone(d.Features)
+	return d
+}
+
 // hostInfo is what host's current listener instance reported in its hello:
-// the gate state, build commit, and optional data address.
-func (b *broker) hostInfo(host string) (gateUnverified bool, version, dataAddr string) {
+// the gate state, build commit, data address and data-plane capabilities.
+func (b *broker) hostInfo(host string) (gateUnverified bool, version, dataAddr string, data DataCaps) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if h := b.hosts[host]; h != nil {
-		return h.gateUnverified, h.version, h.dataAddr
+		return h.gateUnverified, h.version, h.dataAddr, cloneDataCaps(h.data)
 	}
-	return false, "", ""
+	return false, "", "", DataCaps{}
 }
 
 // hostSnapshot is the live in-memory state of host's listener.
-func (b *broker) hostSnapshot(host string) (up bool, contact time.Time, gateUnverified bool, version, description, dataAddr string) {
+func (b *broker) hostSnapshot(host string) (up bool, contact time.Time, gateUnverified bool, version, description, dataAddr string, data DataCaps) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if h := b.hosts[host]; h != nil {
-		return len(h.subs) > 0, h.contact, h.gateUnverified, h.version, h.description, h.dataAddr
+		return len(h.subs) > 0, h.contact, h.gateUnverified, h.version, h.description, h.dataAddr, cloneDataCaps(h.data)
 	}
-	return false, time.Time{}, false, "", "", ""
+	return false, time.Time{}, false, "", "", "", DataCaps{}
 }
 
 func (b *broker) connected(host string) bool {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -144,7 +145,7 @@ type agentOp func(r *http.Request, c Caller) (any, error)
 func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 	ops := map[string]agentOp{
 		"POST /peer/hello":                 svc.httpHello,
-		"GET /peer/identity":               func(_ *http.Request, c Caller) (any, error) { return identityOut(c, nil), nil },
+		"GET /peer/identity":               func(r *http.Request, c Caller) (any, error) { return identityOut(c, nil, remoteIP(r.RemoteAddr)), nil },
 		"POST /peer/send":                  svc.httpSend,
 		"POST /peer/ack":                   svc.httpAck,
 		"GET /peer/list":                   svc.httpList,
@@ -195,20 +196,34 @@ func identify(id Identity, log *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
+func remoteIP(remoteAddr string) string {
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	if a, err := netip.ParseAddr(remoteAddr); err == nil {
+		return a.Unmap().String()
+	}
+	return ""
+}
+
 func (s *Service) httpHello(r *http.Request, c Caller) (any, error) {
 	var b helloBody
 	if err := decode(r, &b); err != nil {
 		return nil, err
 	}
+	dataAddr := b.DataAddr
+	if dataAddr == "" {
+		dataAddr = remoteIP(r.RemoteAddr)
+	}
 	res, err := s.Hello(r.Context(), c, HelloIn{
 		Instance: b.Instance, StartedAt: b.StartedAt, Runs: b.Runs, GateUnverified: b.GateUnverified,
 		SupportsRequireApproval: b.SupportsRequireApproval, Version: b.Version, Description: b.Description,
-		DataAddr: b.DataAddr,
+		DataAddr: dataAddr, Data: b.Data,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return identityOut(c, res.Cancel), nil
+	return identityOut(c, res.Cancel, res.DataAddr), nil
 }
 
 func (s *Service) httpSend(r *http.Request, c Caller) (any, error) {
@@ -277,7 +292,7 @@ func (s *Service) httpHosts(r *http.Request, _ Caller) (any, error) {
 		out = append(out, PeerHostJSON{
 			Name: h.Name, Up: h.Up, Busy: h.Busy, LastSeenAt: h.LastSeenAt,
 			Version: h.Version, VersionState: h.VersionState, Gate: h.Gate, Description: h.Description,
-			DataAddr: h.DataAddr,
+			DataAddr: h.DataAddr, Data: h.Data,
 		})
 	}
 	return out, nil
@@ -547,11 +562,11 @@ func (s *Service) Hub(ctx context.Context) (HubJSON, error) {
 	}
 	hosts := make([]HostJSON, 0, len(raw))
 	for _, x := range raw {
-		gateUnverified, ver, dataAddr := s.broker.hostInfo(x.Name)
+		gateUnverified, ver, dataAddr, data := s.broker.hostInfo(x.Name)
 		hosts = append(hosts, HostJSON{
 			Name: x.Name, Instance: x.Instance, InstanceStartedAt: x.InstanceStartedAt,
 			LastSeenAt: x.LastSeenAt, AckedSeq: x.AckedSeq, GateUnverified: gateUnverified,
-			Version: ver, VersionState: versionState(ver, s.cfg.Version), DataAddr: dataAddr,
+			Version: ver, VersionState: versionState(ver, s.cfg.Version), DataAddr: dataAddr, Data: data,
 		})
 	}
 	s.stateMu.Lock()

@@ -70,7 +70,9 @@ type Listener struct {
 	// DataAddrSocket, when set (the HA add-on's tailscaled socket), is queried
 	// for the add-on's tailnet IPv4 and sent in every hello as data_addr.
 	DataAddrSocket string
-	Log            *slog.Logger
+	// Data is the data-plane capability this listener advertises in hello.
+	Data DataCaps
+	Log  *slog.Logger
 
 	MinBackoff, MaxBackoff, IdleTimeout time.Duration
 }
@@ -200,7 +202,7 @@ type session struct {
 
 func (s *session) run(ctx context.Context, opened func()) error {
 	l := s.l
-	hello := Hello{Instance: l.Instance, StartedAt: l.StartedAt, Version: l.Version, Description: l.Description}
+	hello := Hello{Instance: l.Instance, StartedAt: l.StartedAt, Version: l.Version, Description: l.Description, Data: l.Data}
 	if l.DataAddrSocket != "" {
 		hello.DataAddr = DataAddrFromSocket(ctx, l.DataAddrSocket)
 	}

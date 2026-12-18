@@ -148,7 +148,10 @@ func (f *fixture) seed() {
 	ctx := context.Background()
 	homelab := caller("homelab", peer.KindRequest, peer.KindResult, peer.KindStatus)
 	ha := caller("homeassistant", peer.KindResult, peer.KindStatus)
-	if _, err := f.svc.Hello(ctx, ha, peer.HelloIn{Instance: "ha-1", StartedAt: time.Now(), Version: "abc1234"}); err != nil {
+	if _, err := f.svc.Hello(ctx, ha, peer.HelloIn{
+		Instance: "ha-1", StartedAt: time.Now(), Version: "abc1234",
+		DataAddr: "100.94.35.9", Data: peer.DataCaps{Receive: true, Port: 7791, Features: []string{"files"}},
+	}); err != nil {
 		f.t.Fatal(err)
 	}
 	if _, err := f.svc.Send(ctx, homelab, peer.Send{ID: "req-1", Kind: peer.KindRequest, Target: "homeassistant", Text: "list add-ons"}); err != nil {
@@ -301,7 +304,7 @@ func TestPageShowsTheHub(t *testing.T) {
 	for _, want := range []string{
 		"homelab → homeassistant · Bash", "round 1", "not sent yet", "list add-ons",
 		"ha addons restart &lt;mqtt&gt;", // escaped
-		"homeassistant", "abc1234",
+		"homeassistant", "abc1234", "100.94.35.9:7791", "recv (files)",
 		"working on it", "progress",
 		"No phone enrolled", "Enrol a phone",
 	} {

@@ -24,6 +24,13 @@ import (
 	"unicode/utf8"
 )
 
+// DataCaps is what a listener reports it can do on the data plane.
+type DataCaps struct {
+	Receive  bool     `json:"receive"`
+	Port     int      `json:"port,omitempty"`
+	Features []string `json:"features,omitempty"`
+}
+
 type Hello struct {
 	Instance  string    `json:"instance"`
 	StartedAt time.Time `json:"started_at"`
@@ -42,6 +49,8 @@ type Hello struct {
 	Description string `json:"description,omitempty"`
 	// DataAddr is the optional tailnet IPv4 reported by the HA add-on's tailscaled.
 	DataAddr string `json:"data_addr,omitempty"`
+	// Data is what this listener can do on the data plane.
+	Data DataCaps `json:"data"`
 }
 
 // Identity is PeerIdentity: the caller as the hub sees it.
@@ -52,6 +61,8 @@ type Identity struct {
 	// Cancel (hello only) lists the reported runs the hub no longer holds
 	// as running for this instance; the listener stops them.
 	Cancel []string `json:"cancel"`
+	// DataAddr is this host's tailnet data address as the hub sees it.
+	DataAddr string `json:"data_addr,omitempty"`
 }
 
 type Send struct {
@@ -470,6 +481,7 @@ type HostInfo struct {
 	Gate         string    `json:"gate"`
 	Description  string    `json:"description,omitempty"`
 	DataAddr     string    `json:"data_addr,omitempty"`
+	Data         DataCaps  `json:"data"`
 }
 
 // Hosts returns every host known to the hub and its live listener state.

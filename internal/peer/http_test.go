@@ -314,7 +314,7 @@ func TestWireMembers(t *testing.T) {
 			"sender,spent_usd,state,step,step_hash,summary,target,text,tool,turn,updated_at,used_seconds"},
 		"PeerRequestFrame": {frameOut(Request{ID: "r", DeadlineAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,sender,state,target,text,turn"},
 		"PeerMessage":      {messageOut(Message{ID: "m"}), "body,created_at,delivered,id,kind,phase,read,request_id,sender,seq,target"},
-		"PeerIdentity":     {identityOut(homelab, nil), "cancel,host,kinds,node"},
+		"PeerIdentity":     {identityOut(homelab, nil, ""), "cancel,host,kinds,node"},
 		"PeerSendResult":   {sendResultJSON{}, "id,kind,outcome,replayed"},
 		"PeerClaimResult":  {claimResultJSON{}, "remaining_seconds,remaining_usd,request,run_token,thread"},
 		"PeerResultAck":    {resultAckJSON{}, "discarded,request"},
@@ -327,6 +327,92 @@ func TestWireMembers(t *testing.T) {
 	// A whole-request grant adds one member, only when there is one.
 	if got := keys(requestOut(Request{ID: "r", GrantedRound: 1})); !strings.Contains(got, ",granted,") {
 		t.Errorf("granted request members: %s", got)
+	}
+	if got := keys(identityOut(homelab, nil, "100.64.0.1")); got != "cancel,data_addr,host,kinds,node" {
+		t.Errorf("identity with data_addr members: %s", got)
+	}
+}
+
+func TestHelloDiscoveryDataAddrAndCaps(t *testing.T) {
+	t.Parallel()
+	h := newHub(t)
+	a := h.as(t, homelab)
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	// Without data_addr in hello, hub uses the connection's remote IP and returns it.
+	r := a.do(http.MethodPost, "/api/peer/hello", map[string]any{
+		"instance":   "i1",
+		"started_at": t0,
+		"data":       map[string]any{"receive": true, "port": 7791, "features": []string{"files", "files"}},
+	})
+	if r.status != http.StatusOK {
+		t.Fatalf("hello: %d %s", r.status, r.body)
+	}
+	var id identityJSON
+	if err := json.Unmarshal(r.body, &id); err != nil {
+		t.Fatal(err)
+	}
+	if id.DataAddr != "127.0.0.1" {
+		t.Fatalf("hello data_addr = %q, want 127.0.0.1", id.DataAddr)
+	}
+
+	// GET /peer/identity also reports the caller's remote IP as data_addr.
+	ri := a.do(http.MethodGet, "/api/peer/identity", nil)
+	if ri.status != http.StatusOK {
+		t.Fatalf("identity: %d %s", ri.status, ri.body)
+	}
+	var gid identityJSON
+	_ = json.Unmarshal(ri.body, &gid)
+	if gid.DataAddr != "127.0.0.1" {
+		t.Fatalf("identity data_addr = %q, want 127.0.0.1", gid.DataAddr)
+	}
+
+	// Explicit data_addr (Home Assistant case) overrides remote IP and is returned.
+	ha := h.as(t, Caller{Node: "ha-node", Host: "homeassistant", Kinds: []Kind{KindRequest, KindResult, KindStatus}})
+	rha := ha.do(http.MethodPost, "/api/peer/hello", map[string]any{
+		"instance":   "ha1",
+		"started_at": t0,
+		"data_addr":  "100.94.35.9",
+		"data":       map[string]any{"receive": false},
+	})
+	if rha.status != http.StatusOK {
+		t.Fatalf("ha hello: %d %s", rha.status, rha.body)
+	}
+	var haID identityJSON
+	_ = json.Unmarshal(rha.body, &haID)
+	if haID.DataAddr != "100.94.35.9" {
+		t.Fatalf("ha hello data_addr = %q, want 100.94.35.9", haID.DataAddr)
+	}
+
+	// GET /peer/hosts reports both hosts' data_addr and normalized data capabilities.
+	rh := a.do(http.MethodGet, "/api/peer/hosts", nil)
+	if rh.status != http.StatusOK {
+		t.Fatalf("hosts: %d %s", rh.status, rh.body)
+	}
+	var hosts []PeerHostJSON
+	if err := json.Unmarshal(rh.body, &hosts); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]PeerHostJSON{}
+	for _, x := range hosts {
+		byName[x.Name] = x
+	}
+	if hl := byName["homelab"]; hl.DataAddr != "127.0.0.1" || !hl.Data.Receive || hl.Data.Port != 7791 || !slices.Equal(hl.Data.Features, []string{"files"}) {
+		t.Fatalf("homelab host = %+v", hl)
+	}
+	if hax := byName["homeassistant"]; hax.DataAddr != "100.94.35.9" || hax.Data.Receive || hax.Data.Port != 0 || len(hax.Data.Features) != 0 {
+		t.Fatalf("homeassistant host = %+v", hax)
+	}
+
+	// Invalid data.port and data.features are refused.
+	for _, bad := range []map[string]any{
+		{"instance": "i2", "started_at": t0.Add(time.Second), "data": map[string]any{"port": 70000}},
+		{"instance": "i2", "started_at": t0.Add(time.Second), "data": map[string]any{"port": -1}},
+		{"instance": "i2", "started_at": t0.Add(time.Second), "data": map[string]any{"features": []string{"Bad Feature!"}}},
+	} {
+		if rb := a.do(http.MethodPost, "/api/peer/hello", bad); rb.status != http.StatusBadRequest {
+			t.Fatalf("bad data %v: got %d %s, want 400", bad, rb.status, rb.body)
+		}
 	}
 }
 

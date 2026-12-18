@@ -13,13 +13,15 @@ type helloBody struct {
 	Version                 string    `json:"version,omitempty"`
 	Description             string    `json:"description,omitempty"`
 	DataAddr                string    `json:"data_addr,omitempty"`
+	Data                    DataCaps  `json:"data"`
 }
 
 type identityJSON struct {
-	Node   string   `json:"node"`
-	Host   string   `json:"host"`
-	Kinds  []Kind   `json:"kinds"`
-	Cancel []string `json:"cancel"`
+	Node     string   `json:"node"`
+	Host     string   `json:"host"`
+	Kinds    []Kind   `json:"kinds"`
+	Cancel   []string `json:"cancel"`
+	DataAddr string   `json:"data_addr,omitempty"`
 }
 
 type sendBody struct {
@@ -227,6 +229,7 @@ type PeerHostJSON struct {
 	Gate         string    `json:"gate"`
 	Description  string    `json:"description,omitempty"`
 	DataAddr     string    `json:"data_addr,omitempty"`
+	Data         DataCaps  `json:"data"`
 }
 
 // HostJSON is a peer host as the operator sees it.
@@ -240,6 +243,7 @@ type HostJSON struct {
 	Version           string    `json:"version,omitempty"`
 	VersionState      string    `json:"version_state,omitempty"`
 	DataAddr          string    `json:"data_addr,omitempty"`
+	Data              DataCaps  `json:"data"`
 }
 
 // HubJSON is the hub's state for the operator (peer-hub status).
@@ -373,7 +377,7 @@ func frameOut(r Request) requestFrameJSON {
 	}
 }
 
-func identityOut(c Caller, cancel []string) identityJSON {
+func identityOut(c Caller, cancel []string, dataAddr string) identityJSON {
 	kinds := c.Kinds
 	if kinds == nil {
 		kinds = []Kind{}
@@ -381,7 +385,7 @@ func identityOut(c Caller, cancel []string) identityJSON {
 	if cancel == nil {
 		cancel = []string{}
 	}
-	return identityJSON{Node: c.Node, Host: c.Host, Kinds: kinds, Cancel: cancel}
+	return identityJSON{Node: c.Node, Host: c.Host, Kinds: kinds, Cancel: cancel, DataAddr: dataAddr}
 }
 
 func timeOut(t time.Time) *time.Time {

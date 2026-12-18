@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +81,51 @@ func (e env) doctor(c *cli.Context) error {
 	} else {
 		checks = append(checks, check{Name: "dashboard_mutations_unreachable", OK: true, Skipped: true,
 			Detail: "skipped: no --dashboard given (pass it on the Home Assistant box)"})
+	}
+
+	var dataAddr string
+	var dataPort int
+	if identity != nil {
+		dataAddr = identity.DataAddr
+		if hs, err := cl.Hosts(ctx); err == nil {
+			for _, h := range hs {
+				if h.Name == identity.Host {
+					if h.DataAddr != "" {
+						dataAddr = h.DataAddr
+					}
+					if h.Data.Receive && h.Data.Port > 0 {
+						dataPort = h.Data.Port
+					}
+					break
+				}
+			}
+		}
+	}
+	if dataAddr == "" {
+		checks = append(checks, check{Name: "local_whois", OK: true, Skipped: true,
+			Detail: "skipped: data address unknown"})
+	} else if sock := c.String("tailscale-socket"); sock != "" || peerclient.IsTailnetIP(dataAddr) {
+		node, err := peerclient.LocalWhoIs(ctx, sock, dataAddr)
+		if err != nil {
+			add("local_whois", false, "whois %s: %v", dataAddr, err)
+		} else {
+			add("local_whois", true, "%s resolved to %s", dataAddr, node)
+		}
+	} else {
+		checks = append(checks, check{Name: "local_whois", OK: true, Skipped: true,
+			Detail: "skipped: data address is not a tailnet IP"})
+	}
+	if dataPort > 0 && dataAddr != "" {
+		target := net.JoinHostPort(dataAddr, strconv.Itoa(dataPort))
+		if conn, err := (&net.Dialer{Timeout: probeTimeout}).DialContext(ctx, "tcp", target); err != nil {
+			add("data_port", false, "TCP %s: %v", target, err)
+		} else {
+			conn.Close()
+			add("data_port", true, "TCP %s connected", target)
+		}
+	} else {
+		checks = append(checks, check{Name: "data_port", OK: true, Skipped: true,
+			Detail: "skipped: listener does not advertise a data port"})
 	}
 
 	ok := true

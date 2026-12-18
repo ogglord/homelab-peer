@@ -84,7 +84,7 @@
   {{range $d.Hub.Hosts}}
     <li class="row">
       <span class="grow">{{.Name}}</span>
-      {{if .DataAddr}}<span class="meta mono" title="data address">{{.DataAddr}}</span>{{end}}
+      {{if .DataAddr}}<span class="meta mono" title="data plane">{{hostPort .DataAddr .Data.Port}} · {{if .Data.Receive}}recv{{if .Data.Features}} ({{join .Data.Features ","}}){{end}}{{else}}no recv{{end}}</span>{{end}}
       {{if .GateUnverified}}<span class="meta bad">gate unverified</span>{{end}}
       <span class="meta mono {{if eq .VersionState "behind"}}warn{{end}}"{{if eq .VersionState "behind"}} title="peer is behind the hub's deployed commit"{{end}}>{{if .Version}}{{.Version}}{{else}}unknown{{end}}{{if eq .VersionState "behind"}} · behind{{end}}</span>
       <span class="meta" title="instance {{.Instance}}, started {{full .InstanceStartedAt}}"><time datetime="{{.LastSeenAt.UTC.Format "2006-01-02T15:04:05Z07:00"}}" title="{{full .LastSeenAt}}">{{ago .LastSeenAt}}</time></span>

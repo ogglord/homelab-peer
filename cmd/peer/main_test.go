@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -149,7 +151,7 @@ func TestDoctorReportsChecksAndIdentity(t *testing.T) {
 			t.Fatalf("check failed: %v", c)
 		}
 	}
-	if want := "tailnet_reach hub_http identity capability dashboard_mutations_unreachable"; strings.Join(names, " ") != want {
+	if want := "tailnet_reach hub_http identity capability dashboard_mutations_unreachable local_whois data_port"; strings.Join(names, " ") != want {
 		t.Fatalf("checks %v, want %s", names, want)
 	}
 	id := got["identity"].(map[string]any)
@@ -163,6 +165,72 @@ func TestDoctorReportsChecksAndIdentity(t *testing.T) {
 	r = peerCmd("", "--json", "--hub", ha.URL(), "doctor", "--dashboard", open.URL)
 	if r.code == 0 || !strings.Contains(r.out, `"name":"dashboard_mutations_unreachable","ok":false`) {
 		t.Fatalf("open dashboard: %+v", r)
+	}
+}
+
+func TestDoctorLocalWhoIsAndDataPort(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	ha := h.Serve(haCaller)
+
+	// Fake tailscaled unix socket answering /localapi/v0/whois.
+	sock := filepath.Join(t.TempDir(), "tailscaled.sock")
+	lnSock, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whoisStatus := http.StatusOK
+	whoisSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(whoisStatus)
+		if whoisStatus == http.StatusOK {
+			_, _ = w.Write([]byte(`{"Node":{"ComputedName":"homeassistant-node"}}`))
+		} else {
+			_, _ = w.Write([]byte(`peer not found`))
+		}
+	})}
+	go func() { _ = whoisSrv.Serve(lnSock) }()
+	t.Cleanup(func() { _ = whoisSrv.Close() })
+
+	// Open an ephemeral TCP port and advertise it in hello.
+	dataLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dataLn.Close() })
+	port := dataLn.Addr().(*net.TCPAddr).Port
+
+	cl, err := peerclient.New(ha.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.Hello(context.Background(), peerclient.Hello{
+		Instance:  "ha-1",
+		StartedAt: time.Now(),
+		Data:      peerclient.DataCaps{Receive: true, Port: port, Features: []string{"files"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := peerCmd("", "--json", "--hub", ha.URL(), "doctor", "--tailscale-socket", sock)
+	if r.code != 0 {
+		t.Fatalf("doctor ok: %+v", r)
+	}
+	if !strings.Contains(r.out, `"name":"local_whois","ok":true`) || !strings.Contains(r.out, `"name":"data_port","ok":true`) {
+		t.Fatalf("doctor checks: %s", r.out)
+	}
+
+	// peer hosts shows address, port, and receive features.
+	rh := peerCmd("", "--hub", ha.URL(), "hosts")
+	if rh.code != 0 || !strings.Contains(rh.out, fmt.Sprintf("data=127.0.0.1:%d", port)) || !strings.Contains(rh.out, "recv=files") {
+		t.Fatalf("peer hosts: %+v", rh)
+	}
+
+	// Closing the data port and failing WhoIs both fail doctor.
+	_ = dataLn.Close()
+	whoisStatus = http.StatusNotFound
+	r = peerCmd("", "--json", "--hub", ha.URL(), "doctor", "--tailscale-socket", sock)
+	if r.code == 0 || !strings.Contains(r.out, `"name":"local_whois","ok":false`) || !strings.Contains(r.out, `"name":"data_port","ok":false`) {
+		t.Fatalf("doctor fail: %+v", r)
 	}
 }
 

@@ -37,11 +37,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -265,6 +267,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Usage: "Check the path to the hub, this host's identity and, with --dashboard, that dashboard mutations are unreachable",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "dashboard", Usage: "dashboard origin to probe, e.g. https://homelab.example.com (on the Home Assistant box); unset skips the probe"},
+					&cli.StringFlag{Name: "tailscale-socket", Usage: "tailscaled unix socket for local WhoIs check (default: /run/tailscale/tailscaled.sock)"},
 				},
 				Action: e.doctor,
 			},
@@ -982,10 +985,24 @@ func (e env) hosts(c *cli.Context) error {
 		}
 		data := ""
 		if h.DataAddr != "" {
-			data = "data=" + h.DataAddr
+			if h.Data.Port > 0 {
+				data = "data=" + net.JoinHostPort(h.DataAddr, strconv.Itoa(h.Data.Port))
+			} else {
+				data = "data=" + h.DataAddr
+			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\tgate=%s\tver=%s\tseen=%s\t%s\t%s\n",
-			h.Name, up, busy, h.Gate, ver, seen, data, h.Description)
+		recv := "recv=no"
+		if h.Data.Receive {
+			if len(h.Data.Features) > 0 {
+				recv = "recv=" + strings.Join(h.Data.Features, ",")
+			} else {
+				recv = "recv=yes"
+			}
+		} else if len(h.Data.Features) > 0 {
+			recv = "recv=no(" + strings.Join(h.Data.Features, ",") + ")"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\tgate=%s\tver=%s\tseen=%s\t%s\t%s\t%s\n",
+			h.Name, up, busy, h.Gate, ver, seen, data, recv, h.Description)
 	}
 	_ = tw.Flush()
 	return nil
@@ -1158,7 +1175,11 @@ func (e env) listen(c *cli.Context) error {
 		Client: cl, Instance: peerclient.NewInstance(), StartedAt: time.Now(), Log: log,
 		Deliver: func(m peerclient.Message) error { return enc.Encode(m) },
 		OnHello: func(id peerclient.Identity) {
-			log.Info("hello", "host", id.Host, "node", id.Node, "kinds", strings.Join(id.Kinds, ","))
+			attrs := []any{"host", id.Host, "node", id.Node, "kinds", strings.Join(id.Kinds, ",")}
+			if id.DataAddr != "" {
+				attrs = append(attrs, "data_addr", id.DataAddr)
+			}
+			log.Info("hello", attrs...)
 		},
 		UpgradeWatch:   c.String("restart-on-upgrade"),
 		Version:        version,

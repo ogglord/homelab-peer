@@ -11,6 +11,13 @@ import (
 // loss from that report, never from a dropped connection, because the daemon
 // restarts on every deploy that changes its config and runs must survive it.
 
+// DataCaps is what a listener reports it can do on the data plane.
+type DataCaps struct {
+	Receive  bool     `json:"receive"`
+	Port     int      `json:"port,omitempty"`
+	Features []string `json:"features,omitempty"`
+}
+
 // HelloResult is the hub's answer to a hello.
 type HelloResult struct {
 	// Cancel lists the reported runs the hub no longer holds as running for
@@ -18,6 +25,9 @@ type HelloResult struct {
 	Cancel []string
 	// Lost lists the running requests this hello failed as listener_lost.
 	Lost []string
+	// DataAddr is the host's effective tailnet data address: the listener's
+	// reported address if given, else the IP seen on its connection.
+	DataAddr string
 }
 
 // HelloIn is a listener's hello. Runs is the lease report; GateUnverified
@@ -28,9 +38,10 @@ type HelloIn struct {
 	Runs                    []string
 	GateUnverified          bool
 	SupportsRequireApproval bool
-	Version                 string // the listener's build commit
-	Description             string // short line on what this host is for; "" when unset
-	DataAddr                string // optional tailnet IPv4 reported by the HA add-on's tailscaled
+	Version                 string   // the listener's build commit
+	Description             string   // short line on what this host is for; "" when unset
+	DataAddr                string   // optional tailnet IPv4 reported by the HA add-on's tailscaled
+	Data                    DataCaps // data-plane capabilities reported by the listener
 }
 
 // Hello registers c's listener instance. The newest start wins: an instance
@@ -55,24 +66,31 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 			return HelloResult{}, invalid("run ids must be 1 to 64 characters")
 		}
 	}
-	if in.DataAddr != "" {
-		if len(in.DataAddr) > 64 {
+	dataAddr := in.DataAddr
+	if dataAddr != "" {
+		if len(dataAddr) > 64 {
 			return HelloResult{}, invalid("data_addr must be a valid IP address")
 		}
-		if _, err := netip.ParseAddr(in.DataAddr); err != nil {
+		addr, err := netip.ParseAddr(dataAddr)
+		if err != nil || addr.Zone() != "" {
 			return HelloResult{}, invalid("data_addr must be a valid IP address")
 		}
+		dataAddr = addr.Unmap().String()
+	}
+	data, err := validateDataCaps(in.Data)
+	if err != nil {
+		return HelloResult{}, err
 	}
 	receipt := s.now()
 	ok, err := s.st.Hello(ctx, c.Host, instance, startedAt, receipt)
 	if err != nil {
 		return HelloResult{}, err
 	}
-	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200), in.DataAddr) {
+	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200), dataAddr, data) {
 		return HelloResult{}, ErrSuperseded
 	}
 
-	var res HelloResult
+	res := HelloResult{DataAddr: dataAddr}
 	if res.Lost, err = s.lease(ctx, c.Host, instance, runs, receipt); err != nil {
 		return HelloResult{}, err
 	}
@@ -81,6 +99,41 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 	}
 	s.pushQueued(ctx, c.Host)
 	return res, nil
+}
+
+func validateDataCaps(in DataCaps) (DataCaps, error) {
+	if in.Port < 0 || in.Port > 65535 {
+		return DataCaps{}, invalid("data.port must be 0 to 65535")
+	}
+	if len(in.Features) > 16 {
+		return DataCaps{}, invalid("at most 16 data features")
+	}
+	var feats []string
+	if len(in.Features) > 0 {
+		feats = make([]string, 0, len(in.Features))
+		for _, f := range in.Features {
+			if !validFeatureName(f) {
+				return DataCaps{}, invalid("data.features entries must be 1 to 32 lowercase letters, digits, '-' or '_'")
+			}
+			feats = append(feats, f)
+		}
+		slices.Sort(feats)
+		feats = slices.Compact(feats)
+	}
+	return DataCaps{Receive: in.Receive, Port: in.Port, Features: feats}, nil
+}
+
+func validFeatureName(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // lease fails host's running requests that this instance does not hold
