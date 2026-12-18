@@ -88,12 +88,10 @@ and are not built twice.
     "no-WhoIs mode" is not needed.
   - The data port binds `127.0.0.1` only, so the LAN never reaches it, and
     the add-on needs no `host_network`, no `ports` and no `--port=0`.
-  - Still to do: today the node's packet filter lets in only the owner's
-    MacBook, iPhone and desktop, on every port. devbox and homelab cannot
-    see it, and neither can the box's own `tag:ha-agent` node. The grants
-    need `src` devbox and homelab (and macbook), `dst` `tag:hemma-agent-ssh`,
-    `tcp:7791`, with the `deliver` capability. The node is also the add-on's
-    SSH node, so the new grant must open only `tcp:7791`.
+  - Done: the trusted grant reaches `tag:hemma-agent-ssh` on `tcp:7790` and
+    `tcp:7791` (`docs/peer-hub-tailnet-identity.md`; nothing listens on
+    7790 there). The node is also the add-on's SSH node, which the grant
+    does not open: the policy's tests check that `:22` stays closed.
   - Senders push to `100.94.35.9`, not to the box's `tag:ha-agent` address.
     The hub must learn that data address from the box's listener (the hub
     sees the box as `tag:ha-agent`), for example from a configured value in

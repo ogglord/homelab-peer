@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
@@ -217,14 +216,7 @@ func parseWhoIs(raw []byte) (whoIsAnswer, error) {
 // may not. Keep every capability check here, so a change of the policy model
 // stays local.
 func (w whoIsAnswer) sender() (peerdata.Peer, error) {
-	p, err := peerdata.Resolve(w.Node, w.Caps)
-	if err != nil {
-		return peerdata.Peer{}, err
-	}
-	if p.Legacy && !slices.Contains(p.Kinds, peerdata.KindDeliver) {
-		return peerdata.Peer{}, fmt.Errorf("%s gives %s no %q kind", peerdata.CapName, w.Node, peerdata.KindDeliver)
-	}
-	return p, nil
+	return peerdata.Resolve(w.Node, w.Caps)
 }
 
 // owns reports whether ip is one of the node's tailnet addresses.

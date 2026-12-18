@@ -1285,7 +1285,7 @@ func (e env) listen(c *cli.Context) error {
 		Client: cl, Instance: peerclient.NewInstance(), StartedAt: time.Now(), Log: log,
 		Deliver: func(m peerclient.Message) error { return enc.Encode(m) },
 		OnHello: func(id peerclient.Identity) {
-			attrs := []any{"host", id.Host, "node", id.Node, "role", id.Role, "kinds", strings.Join(id.Kinds, ",")}
+			attrs := []any{"host", id.Host, "node", id.Node, "role", id.Role}
 			if id.DataAddr != "" {
 				attrs = append(attrs, "data_addr", id.DataAddr)
 			}

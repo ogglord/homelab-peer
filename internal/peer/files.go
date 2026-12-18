@@ -309,7 +309,7 @@ func fileFailSummary(name, from, to, state string) string {
 	case ReportHashMismatch:
 		return Bounded("file "+strconv.Quote(name)+" reached "+to+" with other bytes than "+from+" announced; it was deleted", maxSummary)
 	case ReportRefused:
-		return Bounded(to+" refused "+from+"'s push of file "+strconv.Quote(name)+": the tailnet policy gives "+from+" no deliver capability towards "+to, maxSummary)
+		return Bounded(to+" refused "+from+"'s push of file "+strconv.Quote(name)+": the tailnet policy gives "+from+" no peer role towards "+to, maxSummary)
 	}
 	return Bounded(from+" no longer has file "+strconv.Quote(name)+" to push (its spool was emptied, e.g. by a reboot); send the request again", maxSummary)
 }

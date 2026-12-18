@@ -82,8 +82,8 @@ func newGrantEnv(t *testing.T) *grantEnv {
 	logs := &logBuffer{}
 	e := &grantEnv{hub: h, hemma: hh, phone: ph, meta: meta, logs: logs,
 		poller: &Poller{Client: client, Hub: svc, Meta: meta, Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))},
-		ha:     hubtest.Caller("homeassistant", "request", "status", "result"),
-		homel:  hubtest.Caller("homelab", "request", "status", "result"),
+		ha:     hubtest.Caller("homeassistant", "limited"),
+		homel:  hubtest.Caller("homelab", "trusted"),
 	}
 	if _, err := svc.Hello(ctx, e.homel, peer.HelloIn{Instance: "homelab-1", StartedAt: time.Now(), SupportsRequireApproval: true}); err != nil {
 		t.Fatal(err)

@@ -435,13 +435,9 @@ func (s *Service) sendRequest(ctx context.Context, c Caller, in Send, parent str
 }
 
 // Reply appends a starter message to open thread id. Only the thread's starter
-// may reply (with KindRequest capability; for a thread started by a run, that
-// run via its run token). If the thread is idle, it moves to waiting and is
+// may reply (for a thread started by a run, that run via its run token). If the thread is idle, it moves to waiting and is
 // pushed to the target; otherwise the message waits for the next turn.
 func (s *Service) Reply(ctx context.Context, c Caller, id, text, runToken string) (Request, ThreadMessage, error) {
-	if !c.May(KindRequest) {
-		return Request{}, ThreadMessage{}, ErrNotPermitted
-	}
 	if id == "" || len(id) > maxID {
 		return Request{}, ThreadMessage{}, invalid("id must be 1 to 64 characters")
 	}
@@ -661,9 +657,6 @@ type ResultIn struct {
 // PostResult finishes c's running turn. A result for a thread that is no
 // longer running is discarded (true) and the current row returned.
 func (s *Service) PostResult(ctx context.Context, c Caller, in ResultIn) (Request, bool, error) {
-	if !c.May(KindResult) {
-		return Request{}, false, ErrNotPermitted
-	}
 	if err := validRunRef(in.ID, in.Instance, in.Attempt, 1); err != nil {
 		return Request{}, false, err
 	}

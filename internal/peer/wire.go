@@ -21,9 +21,10 @@ type helloBody struct {
 }
 
 type identityJSON struct {
-	Node     string   `json:"node"`
-	Host     string   `json:"host"`
-	Role     string   `json:"role"`
+	Node string `json:"node"`
+	Host string `json:"host"`
+	Role string `json:"role"`
+	// shortcut: every kind, for the doctor of CLIs before roles; drop once every host runs a newer CLI.
 	Kinds    []Kind   `json:"kinds"`
 	Cancel   []string `json:"cancel"`
 	DataAddr string   `json:"data_addr,omitempty"`
@@ -406,14 +407,10 @@ func frameOut(r Request) requestFrameJSON {
 }
 
 func identityOut(c Caller, cancel []string, dataAddr string) identityJSON {
-	kinds := c.Kinds
-	if kinds == nil {
-		kinds = []Kind{}
-	}
 	if cancel == nil {
 		cancel = []string{}
 	}
-	return identityJSON{Node: c.Node, Host: c.Host, Role: c.Role, Kinds: kinds, Cancel: cancel, DataAddr: dataAddr}
+	return identityJSON{Node: c.Node, Host: c.Host, Role: c.Role, Kinds: []Kind{KindRequest, KindResult, KindStatus}, Cancel: cancel, DataAddr: dataAddr}
 }
 
 func timeOut(t time.Time) *time.Time {

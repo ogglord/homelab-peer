@@ -175,7 +175,7 @@ func TestRequestLoopOverHTTP(t *testing.T) {
 		*got.Summary != "3 add-ons" || got.ExpiresAt != nil || len(got.Messages) != 2 {
 		t.Fatalf("request: %d %s", wr.status, wr.body)
 	}
-	if r := h.as(t, statusOnly).do(http.MethodGet, "/api/peer/requests/r1", nil); r.status != http.StatusForbidden {
+	if r := h.as(t, laptop).do(http.MethodGet, "/api/peer/requests/r1", nil); r.status != http.StatusForbidden {
 		t.Fatalf("third host read the request: %d %s", r.status, r.body)
 	}
 }
@@ -225,10 +225,7 @@ func TestRequestCreation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, _ := reqHub(t)
-	ha := caller("homeassistant", allKinds)
-	if _, err := h.svc.Send(ctx, haCaller, Send{ID: "r1", Kind: KindRequest, Target: "homelab", Text: "x"}); !errors.Is(err, ErrNotPermitted) {
-		t.Fatalf("caller without the request kind: %v", err)
-	}
+	ha := haCaller
 	h.request(t, "r1", "homeassistant")
 	again, err := h.svc.Send(ctx, homelab, Send{ID: "r1", Kind: KindRequest, Target: "homeassistant", Text: "list add-ons"})
 	if err != nil || !again.Replayed {
@@ -260,11 +257,11 @@ func TestOtherHostCannotTouchRequest(t *testing.T) {
 	}
 	token := co.RunToken
 	before := []Request{h.req(t, "q"), h.req(t, "r")}
-	laptop := h.as(t, statusOnly)
+	lap := h.as(t, laptop)
 	for name, r := range map[string]reply{
-		"claim":  laptop.do(http.MethodPost, "/api/peer/claim", map[string]any{"request_id": "q", "attempt": 0, "instance": "lap-1"}),
-		"park":   laptop.do(http.MethodPost, "/api/peer/park", map[string]any{"request_id": "r", "attempt": 1, "instance": "lab-1", "run_token": token, "tool": "Bash", "step": "rm -rf /", "step_hash": stepHash}),
-		"result": laptop.do(http.MethodPost, "/api/peer/result", map[string]any{"request_id": "r", "attempt": 1, "instance": "lab-1", "outcome": "done"}),
+		"claim":  lap.do(http.MethodPost, "/api/peer/claim", map[string]any{"request_id": "q", "attempt": 0, "instance": "lap-1"}),
+		"park":   lap.do(http.MethodPost, "/api/peer/park", map[string]any{"request_id": "r", "attempt": 1, "instance": "lab-1", "run_token": token, "tool": "Bash", "step": "rm -rf /", "step_hash": stepHash}),
+		"result": lap.do(http.MethodPost, "/api/peer/result", map[string]any{"request_id": "r", "attempt": 1, "instance": "lab-1", "outcome": "done"}),
 	} {
 		if r.status != http.StatusForbidden || r.code() != "not_permitted" {
 			t.Errorf("%s: %d %s", name, r.status, r.body)

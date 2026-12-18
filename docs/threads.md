@@ -313,7 +313,7 @@ connection, as `docs/p2p-data-plane.md` plans.
 
 The hub does not check the address. A wrong one does little harm: a pusher
 dials only the address the hub gave it, the tailnet guarantees that address
-belongs to one node, and the receiver still checks WhoIs, `deliver` and the
+belongs to one node, and the receiver still checks WhoIs, the pusher's role and the
 hub's announcement. If the add-on's node gets a new address, the next hello
 carries it.
 

@@ -142,7 +142,7 @@ func TestRunGranted(t *testing.T) {
 }
 
 // haSender is Home Assistant as a sender of requests.
-var haSender = hubtest.Caller("homeassistant", "request", "result", "status")
+var haSender = hubtest.Caller("homeassistant", "limited")
 
 // The whole loop on a real hub with homelab's listener: Home Assistant's
 // request parks on its first call outside the list, marked grantable; a
@@ -231,18 +231,17 @@ func TestRequireApprovalHookAndLoop(t *testing.T) {
 	if got, rec := park(t, hookCall("Bash", bashInput("peer send request --target ha x")), env); got.Permission != "deny" || rec != nil {
 		t.Fatalf("granted require-approval send-request: %+v parked %+v", got, rec)
 	}
-	// Until the policy names roles, the name homeassistant parks even
-	// without the flag (a new listener under an old hub).
+	// The sender's name decides nothing: only the hub's mark parks.
 	env = hookEnv(t, string(rulesJSON), "", "homeassistant")
 	delete(env, peerclient.EnvRequireApproval)
-	if got, rec := park(t, outside, env); got.Permission != "deny" || rec == nil || !rec.Grantable {
+	if got, rec := park(t, outside, env); got.Permission != "" || rec != nil {
 		t.Fatalf("homeassistant without flag: %+v parked %+v", got, rec)
 	}
 
 	// End-to-end loop: devbox sends --require-approval (uptime, then df -h /),
 	// homelab's listener parks on uptime (grantable, WholeRequestOffered),
 	// whole-request approval runs both to done in one round.
-	devboxSender := hubtest.Caller("devbox", "request", "result", "status")
+	devboxSender := hubtest.Caller("devbox", "trusted")
 	r := &runListener{hub: hubtest.New(t), outbox: t.TempDir(), logs: &syncBuffer{}, done: make(chan error, 1)}
 	r.ha = r.hub.Serve(homelabCaller)
 	h := newHarness(t, bash("uptime"), bash("df -h /"), done)

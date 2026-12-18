@@ -184,13 +184,10 @@ func (h *Hub) AgeClaim(id string, d time.Duration) {
 	}
 }
 
-// Caller is a tailnet caller carrying the peer capability for host.
-func Caller(host string, kinds ...string) peer.Caller {
-	ks := make([]peer.Kind, len(kinds))
-	for i, k := range kinds {
-		ks[i] = peer.Kind(k)
-	}
-	c, err := peer.CallerFromCaps(host+"-node", []peer.CapEntry{{Host: host, Kinds: ks}})
+// Caller is the tailnet node host in role (peerdata.RoleTrusted or
+// RoleLimited).
+func Caller(host, role string) peer.Caller {
+	c, err := peer.CallerFromCaps(host, []peer.CapEntry{{Role: role}})
 	if err != nil {
 		panic(err)
 	}

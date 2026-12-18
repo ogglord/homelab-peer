@@ -50,32 +50,15 @@ func TestCheckFiles(t *testing.T) {
 	}
 }
 
-func TestCombine(t *testing.T) {
-	t.Parallel()
-	host, kinds, err := Combine([]CapEntry{{Host: "devbox", Kinds: []string{"deliver"}}, {Host: "devbox", Kinds: []string{"send", "deliver"}}})
-	if err != nil || host != "devbox" || strings.Join(kinds, ",") != "deliver,send" {
-		t.Fatalf("Combine = %q %v %v", host, kinds, err)
-	}
-	if _, _, err := Combine([]CapEntry{{Host: "devbox"}, {Host: "homelab"}}); err == nil {
-		t.Fatal("two hosts combined")
-	}
-	if _, _, err := Combine(nil); err == nil {
-		t.Fatal("no entries combined")
-	}
-}
-
 func TestResolve(t *testing.T) {
 	t.Parallel()
-	p, err := Resolve("node804", []CapEntry{{Role: RoleTrusted}, {Host: "homelab", Kinds: []string{"deliver"}}})
-	if err != nil || p.Host != "node804" || p.Role != RoleTrusted || p.Legacy {
+	p, err := Resolve("homelab", []CapEntry{{Role: RoleTrusted}, {Role: RoleTrusted}})
+	if err != nil || p.Host != "homelab" || p.Role != RoleTrusted {
 		t.Fatalf("role = %+v %v", p, err)
-	}
-	p, err = Resolve("x", []CapEntry{{Host: "homeassistant", Kinds: []string{"deliver"}}})
-	if err != nil || p.Host != "homeassistant" || p.Role != RoleLimited || !p.Legacy {
-		t.Fatalf("legacy = %+v %v", p, err)
 	}
 	for name, entries := range map[string][]CapEntry{
 		"none":      nil,
+		"no role":   {{}},
 		"unknown":   {{Role: "admin"}},
 		"two roles": {{Role: RoleTrusted}, {Role: RoleLimited}},
 	} {

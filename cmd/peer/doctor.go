@@ -66,7 +66,7 @@ func (e env) doctor(c *cli.Context) error {
 	case err == nil:
 		identity = &id
 		add("identity", true, "node %s speaks for host %s", id.Node, id.Host)
-		add("capability", len(id.Kinds) > 0, "role %s, kinds [%s]", id.Role, strings.Join(id.Kinds, ", "))
+		add("capability", id.Role != "", "role %s", id.Role)
 	case peerclient.IsProblem(err, peerclient.CodeNoCapability):
 		add("identity", true, "identified, but no peer capability")
 		add("capability", false, "%v", err)

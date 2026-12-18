@@ -1,6 +1,7 @@
 package peerclient
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -360,20 +361,24 @@ func (r *runner) checkoutFor(repo *string) (string, error) {
 // marker in RunsDir, so the sweep finds the request.
 func (r *runner) runDir(ctx context.Context, id, checkout string) (string, error) {
 	if r.cfg.RunsDir == "" {
-		return r.launcher.Dir, nil
+		return r.sharedDir(), nil
 	}
 	entry := filepath.Join(r.cfg.RunsDir, runDirName(id))
 	if checkout != "" {
 		return entry, PrepareRunWorktree(ctx, checkout, entry)
 	}
-	return r.launcher.Dir, os.MkdirAll(entry, 0o700)
+	return r.sharedDir(), os.MkdirAll(entry, 0o700)
 }
+
+// sharedDir is where a run without a worktree works: the launcher's
+// directory, or the listener's own (a run's files open it as a root).
+func (r *runner) sharedDir() string { return cmp.Or(r.launcher.Dir, ".") }
 
 // finish deletes what request id kept on this host once it has ended: its
 // Claude session (transcript included: it holds every value the run was
 // handed) and its worktree or marker.
 func (r *runner) finish(ctx context.Context, id, checkout string) {
-	dir := r.launcher.Dir
+	dir := r.sharedDir()
 	entry := ""
 	if r.cfg.RunsDir != "" {
 		entry = filepath.Join(r.cfg.RunsDir, runDirName(id))

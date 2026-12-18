@@ -133,8 +133,8 @@ func (f *fixture) signIn(code string) (resp, []*http.Cookie) {
 	return cb, session
 }
 
-func caller(host string, kinds ...peer.Kind) peer.Caller {
-	c, err := peer.CallerFromCaps(host+"-node", []peer.CapEntry{{Host: host, Kinds: kinds}})
+func caller(host, role string) peer.Caller {
+	c, err := peer.CallerFromCaps(host, []peer.CapEntry{{Role: role}})
 	if err != nil {
 		panic(err)
 	}
@@ -146,8 +146,8 @@ func caller(host string, kinds ...peer.Kind) peer.Caller {
 func (f *fixture) seed() {
 	f.t.Helper()
 	ctx := context.Background()
-	homelab := caller("homelab", peer.KindRequest, peer.KindResult, peer.KindStatus)
-	ha := caller("homeassistant", peer.KindResult, peer.KindStatus)
+	homelab := caller("homelab", "trusted")
+	ha := caller("homeassistant", "limited")
 	if _, err := f.svc.Hello(ctx, ha, peer.HelloIn{
 		Instance: "ha-1", StartedAt: time.Now(), Version: "abc1234",
 		DataAddr: "100.94.35.9", Data: peer.DataCaps{Receive: true, Port: 7791, Features: []string{"files"}},

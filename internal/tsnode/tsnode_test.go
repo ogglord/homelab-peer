@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +28,7 @@ func TestCallerFromWhoIs(t *testing.T) {
 		}
 		return tailcfg.PeerCapMap{peer.CapName: vals}
 	}
-	grant := `{"host":"laptop","kinds":["status","secret"],"secrets":["laptop/*"]}`
+	grant := `{"role":"limited"}`
 	for _, tc := range []struct {
 		name     string
 		who      *apitype.WhoIsResponse
@@ -42,9 +41,13 @@ func TestCallerFromWhoIs(t *testing.T) {
 			Node:   &tailcfg.Node{ComputedName: "laptop"},
 			CapMap: caps(`{"host":`),
 		}, wantErr: peer.ErrNoCapability},
-		{name: "grants name different hosts", who: &apitype.WhoIsResponse{
+		{name: "grants give different roles", who: &apitype.WhoIsResponse{
 			Node:   &tailcfg.Node{ComputedName: "laptop"},
-			CapMap: caps(grant, `{"host":"desktop","kinds":["status"]}`),
+			CapMap: caps(grant, `{"role":"trusted"}`),
+		}, wantErr: peer.ErrNoCapability},
+		{name: "legacy grant", who: &apitype.WhoIsResponse{
+			Node:   &tailcfg.Node{ComputedName: "laptop"},
+			CapMap: caps(`{"host":"laptop","kinds":["status"]}`),
 		}, wantErr: peer.ErrNoCapability},
 		{name: "valid grant", who: &apitype.WhoIsResponse{
 			Node:   &tailcfg.Node{ComputedName: "laptop", Name: "laptop.tail1234.ts.net."},
@@ -66,8 +69,7 @@ func TestCallerFromWhoIs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if c.Node != tc.wantNode || c.Host != "laptop" ||
-				!slices.Equal(c.Kinds, []peer.Kind{peer.KindStatus}) {
+			if c.Node != tc.wantNode || c.Host != "laptop" || c.Role != "limited" {
 				t.Fatalf("caller = %+v", c)
 			}
 		})
@@ -83,7 +85,7 @@ func TestCallerFromWhoIsRole(t *testing.T) {
 	c, err := callerFromWhoIs(&apitype.WhoIsResponse{
 		Node: &tailcfg.Node{ComputedName: "macbook"}, UserProfile: user, CapMap: caps,
 	})
-	if err != nil || c.Host != "macbook" || c.Role != "trusted" || c.User != "owner@github" || !c.May(peer.KindRequest) {
+	if err != nil || c.Host != "macbook" || c.Role != "trusted" || c.User != "owner@github" {
 		t.Fatalf("untagged caller = %+v, %v", c, err)
 	}
 	c, err = callerFromWhoIs(&apitype.WhoIsResponse{

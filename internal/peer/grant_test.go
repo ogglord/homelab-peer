@@ -332,7 +332,7 @@ func TestRequireApprovalHubAndOldListener(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, clk := reqHub(t)
-	devbox := caller("devbox", allKinds)
+	devbox := caller("devbox")
 	h.hello(t, homelab, labInst)
 
 	if _, err := h.svc.Send(ctx, devbox, Send{ID: "st-ra", Kind: KindStatus, Target: "homelab", Phase: "info", RequireApproval: true}); err == nil {

@@ -136,7 +136,7 @@ func TestLifecycleTransitionTable(t *testing.T) {
 	mkEnv := func(t *testing.T, name string) env {
 		t.Helper()
 		host := "host-" + name
-		c := caller(host, []Kind{KindResult, KindStatus})
+		c := caller(host)
 		inst := "inst-" + name
 		h.hello(t, c, inst)
 		return env{target: c, inst: inst, id: "req-" + name}
@@ -155,8 +155,8 @@ func TestLifecycleTransitionTable(t *testing.T) {
 				}
 			},
 			deny: func(t *testing.T, e env) {
-				if _, err := h.svc.Send(ctx, e.target, Send{ID: e.id, Kind: KindRequest, Target: "homelab", Text: "hi"}); err != ErrNotPermitted {
-					t.Fatalf("unpermitted send: %v", err)
+				if _, err := h.svc.Send(ctx, e.target, Send{ID: e.id, Sender: "homelab", Kind: KindRequest, Target: "homelab", Text: "hi"}); err != ErrSenderMismatch {
+					t.Fatalf("send as another host: %v", err)
 				}
 			},
 		},

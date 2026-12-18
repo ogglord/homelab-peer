@@ -9,7 +9,7 @@ package peerclient
 // which pushes it to the target's data port: PUT /v1/files/<thread>/<seq>/
 // <sha256> on the target's tailnet address, port 7791. Nothing else listens,
 // and the port takes only writes. The receiver checks every connection with
-// WhoIs and the deliver capability the tailnet policy gives the caller
+// WhoIs and the peer role the tailnet policy gives the caller
 // towards it, and accepts only the exact bytes the hub announced from that
 // host, into a quarantine folder under names it makes up. The claim moves
 // them into the run's directory.
@@ -846,7 +846,7 @@ func (d *DataPlane) push(ctx context.Context, f FileFrame) {
 			done()
 			return
 		case status == http.StatusForbidden:
-			log.Warn("the receiver refused this host: no deliver capability towards it in the tailnet policy")
+			log.Warn("the receiver refused this host: no peer role towards it in the tailnet policy")
 			done()
 			d.report(f, FileRefused)
 			return

@@ -19,8 +19,8 @@ import (
 )
 
 var (
-	homelabCaller = hubtest.Caller("homelab", "request", "result", "status")
-	haCaller      = hubtest.Caller("homeassistant", "result", "status")
+	homelabCaller = hubtest.Caller("homelab", "trusted")
+	haCaller      = hubtest.Caller("homeassistant", "limited")
 )
 
 type result struct {
@@ -155,7 +155,7 @@ func TestDoctorReportsChecksAndIdentity(t *testing.T) {
 		t.Fatalf("checks %v, want %s", names, want)
 	}
 	id := got["identity"].(map[string]any)
-	if id["host"] != "homeassistant" || id["node"] != "homeassistant-node" || len(id["kinds"].([]any)) != 2 {
+	if id["host"] != "homeassistant" || id["node"] != "homeassistant" || id["role"] != "limited" {
 		t.Fatalf("identity %v", id)
 	}
 

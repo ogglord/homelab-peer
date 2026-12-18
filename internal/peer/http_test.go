@@ -170,29 +170,6 @@ func TestRolePinnedAtEnrolment(t *testing.T) {
 	}
 }
 
-// An untagged node carrying the homelab capability is accepted and bound to
-// the host its capability names.
-func TestUntaggedNodeBoundToCapabilityHost(t *testing.T) {
-	t.Parallel()
-	h := newHub(t)
-	c, err := CallerFromCaps("ogge-desktop", []CapEntry{{Host: "homelab", Kinds: allKinds}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := h.as(t, c)
-	r := a.do(http.MethodPost, "/api/peer/hello", map[string]any{"instance": "i1", "started_at": "2026-10-29T12:00:00Z"})
-	if r.status != http.StatusOK || !strings.Contains(string(r.body), `"host":"homelab"`) || !strings.Contains(string(r.body), `"node":"ogge-desktop"`) {
-		t.Fatalf("hello: %d %s", r.status, r.body)
-	}
-	if r := a.send(statusBody("s1", "homeassistant")); r.status != http.StatusOK {
-		t.Fatalf("send: %d %s", r.status, r.body)
-	}
-	ms, _ := h.svc.Messages(context.Background(), 10)
-	if len(ms) != 1 || ms[0].Sender != "homelab" {
-		t.Fatalf("messages = %+v, want one from homelab", ms)
-	}
-}
-
 // The sender is the connection's identity: a differing body sender is
 // refused and forwarded-address headers change nothing.
 func TestSenderComesFromConnection(t *testing.T) {
@@ -230,17 +207,17 @@ func TestReadMessageOnlyForSenderOrTarget(t *testing.T) {
 	if r := h.as(t, haCaller).do(http.MethodGet, "/api/peer/messages/homelab/s1", nil); r.status != http.StatusForbidden || r.code() != "not_permitted" {
 		t.Fatalf("other host: %d %s", r.status, r.body)
 	}
-	laptop := h.as(t, statusOnly)
-	if r := laptop.do(http.MethodGet, "/api/peer/inbox", nil); r.status != http.StatusOK || !strings.Contains(string(r.body), `"id":"s1"`) {
+	lap := h.as(t, laptop)
+	if r := lap.do(http.MethodGet, "/api/peer/inbox", nil); r.status != http.StatusOK || !strings.Contains(string(r.body), `"id":"s1"`) {
 		t.Fatalf("inbox: %d %s", r.status, r.body)
 	}
-	if r := laptop.do(http.MethodGet, "/api/peer/messages/homelab/s1", nil); r.status != http.StatusOK || !strings.Contains(string(r.body), `"read":true`) {
+	if r := lap.do(http.MethodGet, "/api/peer/messages/homelab/s1", nil); r.status != http.StatusOK || !strings.Contains(string(r.body), `"read":true`) {
 		t.Fatalf("target read: %d %s", r.status, r.body)
 	}
-	if r := laptop.do(http.MethodGet, "/api/peer/inbox", nil); r.status != http.StatusOK || string(bytes.TrimSpace(r.body)) != "[]" {
+	if r := lap.do(http.MethodGet, "/api/peer/inbox", nil); r.status != http.StatusOK || string(bytes.TrimSpace(r.body)) != "[]" {
 		t.Fatalf("inbox after read: %d %s", r.status, r.body)
 	}
-	if r := laptop.do(http.MethodGet, "/api/peer/messages/homelab/nope", nil); r.status != http.StatusNotFound || r.code() != "unknown_message" {
+	if r := lap.do(http.MethodGet, "/api/peer/messages/homelab/nope", nil); r.status != http.StatusNotFound || r.code() != "unknown_message" {
 		t.Fatalf("missing message: %d %s", r.status, r.body)
 	}
 }
@@ -277,7 +254,7 @@ func TestIdentityIsReadOnly(t *testing.T) {
 	if err := json.Unmarshal(r.body, &id); r.status != http.StatusOK || err != nil {
 		t.Fatalf("identity: %d %s", r.status, r.body)
 	}
-	if id.Host != haCaller.Host || id.Node != haCaller.Node || len(id.Kinds) != len(haCaller.Kinds) || id.Cancel == nil || len(id.Cancel) != 0 {
+	if id.Host != haCaller.Host || id.Node != haCaller.Node || id.Cancel == nil || len(id.Cancel) != 0 {
 		t.Fatalf("identity = %+v, want %+v", id, haCaller)
 	}
 	// The listener's instance still holds the host: its stream is accepted.
@@ -305,7 +282,7 @@ func TestListActivityAcrossCircle(t *testing.T) {
 	}
 
 	// laptop is neither sender nor target of anything listed.
-	r := h.as(t, statusOnly).do(http.MethodGet, "/api/peer/list", nil)
+	r := h.as(t, laptop).do(http.MethodGet, "/api/peer/list", nil)
 	if r.status != http.StatusOK {
 		t.Fatalf("list: %d %s", r.status, r.body)
 	}
@@ -332,13 +309,13 @@ func TestListActivityAcrossCircle(t *testing.T) {
 	}
 }
 
-// A send with the removed secret kind is refused (403 not_permitted) and
-// leaves no outcome behind.
+// A send with the removed secret kind is refused and leaves no outcome
+// behind.
 func TestSecretKindIsRefused(t *testing.T) {
 	t.Parallel()
 	h := newHub(t)
 	a := h.as(t, homelab)
-	if r := a.send(map[string]any{"id": "x1", "kind": "secret", "target": "homeassistant"}); r.status != http.StatusForbidden || r.code() != "not_permitted" {
+	if r := a.send(map[string]any{"id": "x1", "kind": "secret", "target": "homeassistant"}); r.status != http.StatusBadRequest || r.code() != "invalid_message" {
 		t.Fatalf("secret kind: %d %s", r.status, r.body)
 	}
 	if outs, _ := h.svc.Outcomes(context.Background(), 10); len(outs) != 0 {

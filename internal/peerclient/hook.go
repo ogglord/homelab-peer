@@ -628,9 +628,7 @@ func Park(ctx context.Context, stdin io.Reader, env func(string) string, hub Hub
 	if rules.Permits(call.ToolName, call.ToolInput) {
 		return Decision{Permission: "allow", Reason: "on this host's allow list"}
 	}
-	// shortcut: the sender name also parks until the policy names roles (a
-	// new listener under an old hub); drop it with the legacy capability.
-	if env(EnvRequireApproval) != "1" && env(EnvRequestSender) != "homeassistant" {
+	if env(EnvRequireApproval) != "1" {
 		return Decision{}
 	}
 	sends := sendsRequest(call.ToolName, call.ToolInput)

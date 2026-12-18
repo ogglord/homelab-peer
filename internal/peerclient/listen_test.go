@@ -11,8 +11,8 @@ import (
 )
 
 var (
-	homelabCaller = hubtest.Caller("homelab", "request", "result", "status")
-	haCaller      = hubtest.Caller("homeassistant", "result", "status")
+	homelabCaller = hubtest.Caller("homelab", "trusted")
+	haCaller      = hubtest.Caller("homeassistant", "limited")
 )
 
 func client(t *testing.T, s *hubtest.Server) *peerclient.Client {

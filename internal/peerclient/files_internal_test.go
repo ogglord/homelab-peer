@@ -49,10 +49,6 @@ func (f *fakeTailnet) socket(t *testing.T) string {
 	return sock
 }
 
-func whoisBody(host string, kinds ...string) string {
-	return whoisCaps(host, peerdata.CapEntry{Host: host, Kinds: kinds})
-}
-
 // whoisRole is node with role towards this host: it speaks for its name.
 func whoisRole(node, role string) string { return whoisCaps(node, peerdata.CapEntry{Role: role}) }
 
@@ -110,7 +106,7 @@ func (h *fakeHub) waitFor(t *testing.T, want ...string) {
 func sum(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
 
 // The data port takes only the exact bytes the hub announced, from the host
-// the tailnet says is calling and only with the deliver capability; what it
+// the tailnet says is calling and only with a peer role; what it
 // takes waits in the quarantine until a claim moves it.
 func TestDataPortReceives(t *testing.T) {
 	t.Parallel()
@@ -140,7 +136,7 @@ func TestDataPortReceives(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	tn.set(whoisBody("devbox", peerdata.KindDeliver))
+	tn.set(whoisRole("devbox", peerdata.RoleTrusted))
 	if got := put(f, body); got != http.StatusNotFound {
 		t.Fatalf("not announced: %d, want 404", got)
 	}
@@ -149,11 +145,11 @@ func TestDataPortReceives(t *testing.T) {
 	if got := put(f, body); got != http.StatusForbidden {
 		t.Fatalf("not a tailnet node: %d, want 403", got)
 	}
-	tn.set(whoisBody("devbox", "send"))
+	tn.set(whoisCaps("devbox", peerdata.CapEntry{}))
 	if got := put(f, body); got != http.StatusForbidden {
-		t.Fatalf("no deliver capability: %d, want 403", got)
+		t.Fatalf("no role: %d, want 403", got)
 	}
-	tn.set(whoisBody("homeassistant", peerdata.KindDeliver))
+	tn.set(whoisRole("homeassistant", peerdata.RoleTrusted))
 	if got := put(f, body); got != http.StatusNotFound {
 		t.Fatalf("another host than announced: %d, want 404", got)
 	}
@@ -471,7 +467,7 @@ func TestLoopbackReceives(t *testing.T) {
 	tn := &fakeTailnet{}
 	b, _ := json.Marshal(map[string]any{
 		"Node":   map[string]any{"ComputedName": "devbox", "Addresses": []string{"100.103.115.104/32"}},
-		"CapMap": map[string]any{peerdata.CapName: []peerdata.CapEntry{{Host: "devbox", Kinds: []string{peerdata.KindDeliver}}}},
+		"CapMap": map[string]any{peerdata.CapName: []peerdata.CapEntry{{Role: peerdata.RoleTrusted}}},
 	})
 	tn.set(string(b))
 	sock := tn.socket(t)
@@ -522,4 +518,20 @@ func TestLoopbackReceives(t *testing.T) {
 	if caps := d.caps(t.Context(), ""); caps.Receive {
 		t.Fatal("receiving on loopback without a data address to report")
 	}
+}
+
+// A listener without --checkout runs in its own working directory
+// (Launcher.Dir ""): a run's files still have a directory to go to.
+func TestRunDirWithoutLauncherDir(t *testing.T) {
+	t.Parallel()
+	r := &runner{cfg: Runs{RunsDir: t.TempDir()}}
+	dir, err := r.runDir(context.Background(), "t1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("run dir %q: %v", dir, err)
+	}
+	root.Close()
 }

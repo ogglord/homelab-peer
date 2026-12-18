@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -86,13 +85,8 @@ func (h *hub) dbBytes(t *testing.T) []byte {
 	return all
 }
 
-func caller(host string, kinds []Kind) Caller {
-	c, err := CallerFromCaps(host+"-node", []CapEntry{{Host: host, Kinds: kinds}})
-	if err != nil {
-		panic(err)
-	}
-	return c
-}
+// caller is the trusted node host.
+func caller(host string) Caller { return roleCaller(host, peerdata.RoleTrusted) }
 
 // roleCaller is node with a role capability: it speaks for its name.
 func roleCaller(node, role string) Caller {
@@ -104,33 +98,22 @@ func roleCaller(node, role string) Caller {
 }
 
 var (
-	allKinds   = []Kind{KindRequest, KindResult, KindStatus}
-	homelab    = caller("homelab", allKinds)
-	haCaller   = caller("homeassistant", []Kind{KindResult, KindStatus})
-	statusOnly = caller("laptop", []Kind{KindStatus})
+	homelab  = caller("homelab")
+	haCaller = roleCaller("homeassistant", peerdata.RoleLimited)
+	laptop   = caller("laptop")
 )
 
 func status(id, target string) Send {
 	return Send{ID: id, Kind: KindStatus, Target: target, Phase: "progress", Body: "working on " + id}
 }
 
-func TestCallerFromCapsUnionsGrants(t *testing.T) {
+func TestCallerFromCapsRefuses(t *testing.T) {
 	t.Parallel()
-	c, err := CallerFromCaps("ha", []CapEntry{
-		{Host: "homeassistant", Kinds: []Kind{KindStatus}},
-		{Host: "homeassistant", Kinds: []Kind{KindResult, "secret", "bogus"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(c.Kinds, []Kind{KindResult, KindStatus}) {
-		t.Errorf("kinds = %v; secret and unknown kinds are dropped", c.Kinds)
-	}
-
 	for name, entries := range map[string][]CapEntry{
-		"none":            nil,
-		"different hosts": {{Host: "a", Kinds: allKinds}, {Host: "b"}},
-		"no host":         {{Kinds: allKinds}},
+		"none":       nil,
+		"no role":    {{}},
+		"two roles":  {{Role: peerdata.RoleTrusted}, {Role: peerdata.RoleLimited}},
+		"other role": {{Role: "admin"}},
 	} {
 		if _, err := CallerFromCaps("n", entries); !errors.Is(err, ErrNoCapability) {
 			t.Errorf("%s: err = %v, want ErrNoCapability", name, err)
@@ -138,12 +121,12 @@ func TestCallerFromCapsUnionsGrants(t *testing.T) {
 	}
 }
 
-// A role gives every kind, whichever role; a limited host's threads require
+// A node speaks for its machine name; a limited host's threads require
 // approval and carry no files.
 func TestRoleCaller(t *testing.T) {
 	t.Parallel()
 	for _, role := range []string{peerdata.RoleTrusted, peerdata.RoleLimited} {
-		if c := roleCaller("macbook", role); c.Host != "macbook" || c.Role != role || !slices.Equal(c.Kinds, allKinds) {
+		if c := roleCaller("macbook", role); c.Host != "macbook" || c.Role != role {
 			t.Errorf("%s caller = %+v", role, c)
 		}
 	}
@@ -217,7 +200,7 @@ func TestStatusValidation(t *testing.T) {
 			t.Errorf("%s: err = %v, want invalid", name, err)
 		}
 	}
-	if _, err := h.svc.Send(context.Background(), homelab, Send{ID: "a", Kind: "secret", Target: "x"}); !errors.Is(err, ErrNotPermitted) {
-		t.Errorf("secret kind: err = %v, want ErrNotPermitted", err)
+	if _, err := h.svc.Send(context.Background(), homelab, Send{ID: "a", Kind: "secret", Target: "x"}); !errors.As(err, new(invalidError)) {
+		t.Errorf("secret kind: err = %v, want invalid", err)
 	}
 }

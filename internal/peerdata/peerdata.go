@@ -8,7 +8,6 @@ package peerdata
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,16 +30,9 @@ const (
 	RoleLimited = "limited"
 )
 
-// KindDeliver is the legacy capability kind that let a node push files to a
-// host's data port. The hub ignores it.
-const KindDeliver = "deliver"
-
-// CapEntry is one value of the peer capability, from one grant: a role, or
-// (legacy, until the policy names roles) a host and its kinds.
+// CapEntry is one value of the peer capability, from one grant: a role.
 type CapEntry struct {
-	Role  string   `json:"role,omitempty"`
-	Host  string   `json:"host,omitempty"`
-	Kinds []string `json:"kinds,omitempty"`
+	Role string `json:"role"`
 }
 
 // MaxHost is the longest host name.
@@ -53,21 +45,14 @@ var ErrNoCapability = errors.New("no usable peer capability")
 type Peer struct {
 	Host string
 	Role string
-	// Legacy: the entries named a host and kinds, not a role.
-	Legacy bool
-	Kinds  []string // legacy entries only
 }
 
 // Resolve says which host node (its tailnet machine name) speaks for and its
-// role. Every role entry must give the same, known role. A node with no role
-// entry falls back to the legacy entries (Combine), whose host
-// "homeassistant" is limited and every other host trusted.
+// role. Every entry must give the same, known role.
 func Resolve(node string, entries []CapEntry) (Peer, error) {
 	var role string
 	for _, e := range entries {
 		switch {
-		case e.Role == "":
-			continue
 		case e.Role != RoleTrusted && e.Role != RoleLimited:
 			return Peer{}, fmt.Errorf("%w: unknown role %q", ErrNoCapability, e.Role)
 		case role != "" && role != e.Role:
@@ -75,21 +60,13 @@ func Resolve(node string, entries []CapEntry) (Peer, error) {
 		}
 		role = e.Role
 	}
-	if role != "" {
-		if node == "" || len(node) > MaxHost {
-			return Peer{}, fmt.Errorf("%w: no valid machine name", ErrNoCapability)
-		}
-		return Peer{Host: node, Role: role}, nil
+	switch {
+	case role == "":
+		return Peer{}, ErrNoCapability
+	case node == "" || len(node) > MaxHost:
+		return Peer{}, fmt.Errorf("%w: no valid machine name", ErrNoCapability)
 	}
-	host, kinds, err := Combine(entries)
-	if err != nil {
-		return Peer{}, fmt.Errorf("%w: %w", ErrNoCapability, err)
-	}
-	role = RoleTrusted
-	if host == "homeassistant" {
-		role = RoleLimited
-	}
-	return Peer{Host: host, Role: role, Legacy: true, Kinds: kinds}, nil
+	return Peer{Host: node, Role: role}, nil
 }
 
 // HostName is a node's machine name from WhoIs: its MagicDNS base name, else
@@ -100,27 +77,6 @@ func HostName(computedName, fqdn string) string {
 	}
 	n, _, _ := strings.Cut(fqdn, ".")
 	return n
-}
-
-// Combine unions the legacy capability entries of one node: every entry must
-// name the same host. It returns that host and the sorted, unique kinds;
-// unknown kinds are kept (each side drops what it does not use).
-func Combine(entries []CapEntry) (host string, kinds []string, err error) {
-	if len(entries) == 0 {
-		return "", nil, ErrNoCapability
-	}
-	for _, e := range entries {
-		switch {
-		case e.Host == "" || len(e.Host) > MaxHost:
-			return "", nil, errors.New("an entry names no valid host")
-		case host != "" && host != e.Host:
-			return "", nil, errors.New("entries name different hosts")
-		}
-		host = e.Host
-		kinds = append(kinds, e.Kinds...)
-	}
-	slices.Sort(kinds)
-	return host, slices.Compact(kinds), nil
 }
 
 // DataPort is the port of every host's data listener.

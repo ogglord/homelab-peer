@@ -462,8 +462,7 @@ func TestPromptOnParkSweepAndWithdraw(t *testing.T) {
 func TestRunRequestChaining(t *testing.T) {
 	t.Parallel()
 	h, _ := reqHub(t)
-	haFull := caller("homeassistant", allKinds)
-	lab, ha := h.as(t, homelab), h.as(t, haFull)
+	lab, ha := h.as(t, homelab), h.as(t, haCaller)
 	h.hello(t, homelab, "lab-1")
 	h.request(t, "top", "homelab")
 	claimTop, err := h.svc.Claim(context.Background(), homelab, "top", 0, "lab-1", false)
@@ -480,8 +479,8 @@ func TestRunRequestChaining(t *testing.T) {
 	if c := h.req(t, "child"); c.ParentID != "top" || c.Sender != "homelab" {
 		t.Fatalf("child %+v", c)
 	}
-	h.hello(t, haFull, haInst)
-	claimChild, err := h.svc.Claim(context.Background(), haFull, "child", 0, haInst, false)
+	h.hello(t, haCaller, haInst)
+	claimChild, err := h.svc.Claim(context.Background(), haCaller, "child", 0, haInst, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,10 +38,6 @@ const (
 	KindStatus  Kind = "status"
 )
 
-// validKind reports whether k is a kind a capability may grant. "secret" is
-// no kind any more: secret handover was removed.
-func validKind(k Kind) bool { return k == KindRequest || k == KindResult || k == KindStatus }
-
 // Phase is where a status says its work is.
 type Phase string
 
@@ -379,9 +375,6 @@ func (s *Service) Read(ctx context.Context, c Caller, sender, id string) (Messag
 func (s *Service) Send(ctx context.Context, c Caller, in Send) (SendResult, error) {
 	if in.Sender != "" && in.Sender != c.Host {
 		return SendResult{}, ErrSenderMismatch
-	}
-	if !c.May(in.Kind) {
-		return SendResult{}, ErrNotPermitted
 	}
 	if err := validateCommon(in); err != nil {
 		return SendResult{}, err

@@ -253,9 +253,9 @@ today, and nothing else streams between hosts.
 ## 2. The access rules
 
 **Replaced 2026-12-18 by the role model** (`docs/peer-hub-tailnet-identity.md`):
-four fixed grants give tags and the owner's own devices a role, and the host
-is the node's machine name. The per-host grants with a `deliver` kind that
-this section listed are gone. A trusted host may push to every peer host; a
+two fixed grants give tags and the owner's own devices a role on both ports,
+and the host is the node's machine name. The per-host grants with a
+`deliver` kind that this section listed are gone. A trusted host may push to every peer host; a
 limited host (the Home Assistant box) pushes result files only, and only to
 trusted hosts.
 

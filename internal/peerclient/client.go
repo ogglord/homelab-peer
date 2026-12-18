@@ -57,10 +57,9 @@ type Hello struct {
 
 // Identity is PeerIdentity: the caller as the hub sees it.
 type Identity struct {
-	Node  string   `json:"node"`
-	Host  string   `json:"host"`
-	Role  string   `json:"role"`
-	Kinds []string `json:"kinds"`
+	Node string `json:"node"`
+	Host string `json:"host"`
+	Role string `json:"role"`
 	// Cancel (hello only) lists the reported runs the hub no longer holds
 	// as running for this instance; the listener stops them.
 	Cancel []string `json:"cancel"`
