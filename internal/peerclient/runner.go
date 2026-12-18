@@ -387,7 +387,7 @@ func (r *runner) sweep(ctx context.Context) {
 		if id == "" || busy || ctx.Err() != nil {
 			continue
 		}
-		req, err := r.client.Wait(ctx, id, 0)
+		req, err := r.client.Request(ctx, id)
 		if err == nil && !req.Terminal() {
 			continue
 		}

@@ -19,11 +19,9 @@ var migrations embed.FS
 
 // Migrations are the numbered steps after Schema, in order; the store counts
 // those applied in meta (schema_steps). A step is never edited once
-// deployed; a change is a new step. Every step is additive, so an older hub
-// binary keeps working on the result and a rollback needs no restore: new
-// columns with a default or NULL, new tables and indexes; no renames, drops,
-// or new constraints on existing rows. sqlc lists columns explicitly, so
-// older queries ignore new columns.
+// deployed; a change is a new step. A step may rebuild a table
+// (docs/adr/0001-no-mixed-fleets.md): back up the database before deploying
+// one, and roll back by restoring the backup.
 func Migrations() []string {
 	names, err := fs.Glob(migrations, "migrations/*.sql")
 	if err != nil {

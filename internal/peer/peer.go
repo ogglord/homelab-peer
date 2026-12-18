@@ -2,7 +2,7 @@
 // status messages to each other through it, over its own tailnet node.
 //
 // Agent operations (hello, stream, send, ack, inbox, read, claim, park,
-// result, wait, list) are served on the tailnet listener, where the caller
+// result, request, list) are served on the tailnet listener, where the caller
 // is identified from the connection (Identity) and authorised by its peer
 // capability; every request-scoped one is bound to the caller's host
 // (http.go). The approver phone enrols on a separate listener behind
@@ -136,9 +136,6 @@ type Send struct {
 	RequestID string
 	Text      string // request only
 	Repo      string // request only: optional named checkout on target
-	// Legacy is set when the body carried a field of the removed secret
-	// handover (name, value, secret_names): the send is refused.
-	Legacy bool
 	// RunToken is the X-Peer-Run-Token of a message sent from a run.
 	RunToken string
 }
@@ -368,9 +365,6 @@ func (s *Service) Read(ctx context.Context, c Caller, sender, id string) (Messag
 // Send accepts one message from c. The sender is always c's host; a body
 // sender that differs is refused.
 func (s *Service) Send(ctx context.Context, c Caller, in Send) (SendResult, error) {
-	if in.Legacy || in.Kind == "secret" {
-		return SendResult{}, invalid("secret handover was removed: name, value and secret_names are not accepted")
-	}
 	if in.Sender != "" && in.Sender != c.Host {
 		return SendResult{}, ErrSenderMismatch
 	}

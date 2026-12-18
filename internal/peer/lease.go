@@ -26,7 +26,7 @@ type HelloIn struct {
 	StartedAt      time.Time
 	Runs           []string
 	GateUnverified bool
-	Version        string // the listener's build commit; "" from older clients
+	Version        string // the listener's build commit
 	Description    string // short line on what this host is for; "" when unset
 }
 

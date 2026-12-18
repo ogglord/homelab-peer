@@ -143,12 +143,13 @@ func TestStatusValidation(t *testing.T) {
 		"no target":    {ID: "a", Kind: KindStatus, Phase: "info"},
 		"long body":    {ID: "a", Kind: KindStatus, Target: "x", Phase: "info", Body: string(make([]byte, maxBody+1))},
 		"carries text": {ID: "a", Kind: KindStatus, Target: "x", Phase: "info", Text: "x"},
-		"legacy name":  {ID: "a", Kind: KindStatus, Target: "x", Phase: "info", Legacy: true},
-		"secret kind":  {ID: "a", Kind: "secret", Target: "x"},
 	} {
 		var inv invalidError
 		if _, err := h.svc.Send(context.Background(), homelab, in); !errors.As(err, &inv) {
 			t.Errorf("%s: err = %v, want invalid", name, err)
 		}
+	}
+	if _, err := h.svc.Send(context.Background(), homelab, Send{ID: "a", Kind: "secret", Target: "x"}); !errors.Is(err, ErrNotPermitted) {
+		t.Errorf("secret kind: err = %v, want ErrNotPermitted", err)
 	}
 }

@@ -62,12 +62,11 @@ type Send struct {
 }
 
 type SendResult struct {
-	ID       string  `json:"id"`
-	Kind     string  `json:"kind"`
-	Outcome  string  `json:"outcome"`
-	Reason   *string `json:"reason"`
-	Seq      *int64  `json:"seq,omitempty"`
-	Replayed bool    `json:"replayed"`
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	Outcome  string `json:"outcome"`
+	Seq      *int64 `json:"seq,omitempty"`
+	Replayed bool   `json:"replayed"`
 }
 
 // Message kinds a client sends.
@@ -142,13 +141,8 @@ func (e *UnreachableError) Unwrap() error { return e.Err }
 // what the launcher hands a run so its peer commands reach the same hub.
 const EnvHubURL = "PEER_HUB_URL"
 
-// requestTimeout bounds every request but the stream; a long poll gets its
-// wait on top.
+// requestTimeout bounds every request but the stream.
 const requestTimeout = 30 * time.Second
-
-// MaxWait is the longest single wait the hub serves; longer waits repeat
-// it.
-const MaxWait = 60 * time.Second
 
 // Client talks to one hub's agent operations.
 type Client struct {
@@ -179,7 +173,7 @@ func New(hubURL string) (*Client, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return &Client{base: u, http: &http.Client{Transport: &http.Transport{
 		DialContext:           dialer.DialContext,
-		ResponseHeaderTimeout: requestTimeout + MaxWait,
+		ResponseHeaderTimeout: requestTimeout,
 		MaxIdleConns:          4,
 		IdleConnTimeout:       90 * time.Second,
 	}}}, nil
@@ -213,17 +207,16 @@ func (c *Client) Identity(ctx context.Context) (Identity, error) {
 	return id, c.do(ctx, http.MethodGet, "/peer/identity", nil, &id)
 }
 
-// Send sends one request or status. A decided refusal is a
-// SendResult, not an error. With RunToken set the run token goes along as
-// X-Peer-Run-Token, which binds the message to the run's
-// request; the hub refuses a request sent with one.
+// Send sends one request or status. With RunToken set the run token goes
+// along as X-Peer-Run-Token, which binds the message to the run's request;
+// the hub refuses a request sent with one.
 func (c *Client) Send(ctx context.Context, s Send) (SendResult, error) {
 	var r SendResult
 	var hdr http.Header
 	if c.RunToken != "" {
 		hdr = http.Header{"X-Peer-Run-Token": {c.RunToken}}
 	}
-	return r, c.doWith(ctx, http.MethodPost, "/peer/send", hdr, 0, s, &r)
+	return r, c.doWith(ctx, http.MethodPost, "/peer/send", hdr, s, &r)
 }
 
 // SendRequestWithRepo sends a request for target to run in a named checkout.
@@ -267,7 +260,7 @@ type Request struct {
 	ClaimedAt        *time.Time `json:"claimed_at"`
 	ExpiresAt        *time.Time `json:"expires_at"`
 	NotifiedAt       *time.Time `json:"notified_at"`
-	Granted          bool       `json:"granted"` // whole request approved; older hubs never send it
+	Granted          bool       `json:"granted"` // whole request approved
 }
 
 // Request states the client acts on (PeerRequestState).
@@ -340,7 +333,7 @@ type ParkPost struct {
 	Reason      string  `json:"reason,omitempty"`
 	SpentUSD    float64 `json:"spent_usd"`
 	UsedSeconds int64   `json:"used_seconds"`
-	Grantable   bool    `json:"grantable,omitempty"` // the untrusted-sender rule parked it; older hubs ignore it
+	Grantable   bool    `json:"grantable,omitempty"` // the untrusted-sender rule parked it
 }
 
 // Park records a run's blocked step, or its reaching the allowance, and
@@ -372,26 +365,10 @@ func (c *Client) PostResult(ctx context.Context, p ResultPost) (ResultAck, error
 	return r, c.do(ctx, http.MethodPost, "/peer/result", p, &r)
 }
 
-// Wait reads a request, waiting up to wait (at most MaxWait) for it to end.
-func (c *Client) Wait(ctx context.Context, id string, wait time.Duration) (Request, error) {
-	return c.wait(ctx, id, wait, false)
-}
-
-// WaitMarkRead is Wait, marking any unread result message for this request read
-// once it is terminal.
-func (c *Client) WaitMarkRead(ctx context.Context, id string, wait time.Duration) (Request, error) {
-	return c.wait(ctx, id, wait, true)
-}
-
-func (c *Client) wait(ctx context.Context, id string, wait time.Duration, markRead bool) (Request, error) {
-	wait = min(max(wait, 0), MaxWait)
-	secs := int(wait / time.Second)
-	path := "/peer/requests/" + url.PathEscape(id) + "?wait=" + strconv.Itoa(secs)
-	if markRead {
-		path += "&mark_read=1"
-	}
+// Request reads request id.
+func (c *Client) Request(ctx context.Context, id string) (Request, error) {
 	var r Request
-	return r, c.doWith(ctx, http.MethodGet, path, nil, time.Duration(secs)*time.Second, nil, &r)
+	return r, c.do(ctx, http.MethodGet, "/peer/requests/"+url.PathEscape(id), nil, &r)
 }
 
 // RequestDetail is a request and its linked status/result messages.
@@ -400,19 +377,10 @@ type RequestDetail struct {
 	Messages []Message `json:"messages"`
 }
 
-// RequestDetail reads a request and its linked messages. Against an older hub
-// without /detail (404 not_found), it falls back to Wait(0) with empty messages.
+// RequestDetail reads a request and its linked messages.
 func (c *Client) RequestDetail(ctx context.Context, id string) (RequestDetail, error) {
 	var d RequestDetail
-	err := c.do(ctx, http.MethodGet, "/peer/requests/"+url.PathEscape(id)+"/detail", nil, &d)
-	if IsProblem(err, "not_found") {
-		r, werr := c.Wait(ctx, id, 0)
-		if werr != nil {
-			return RequestDetail{}, werr
-		}
-		return RequestDetail{Request: r, Messages: []Message{}}, nil
-	}
-	if err != nil {
+	if err := c.do(ctx, http.MethodGet, "/peer/requests/"+url.PathEscape(id)+"/detail", nil, &d); err != nil {
 		return RequestDetail{}, err
 	}
 	if d.Messages == nil {
@@ -531,12 +499,12 @@ func (c *Client) Read(ctx context.Context, sender, id string) (Message, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
-	return c.doWith(ctx, method, path, nil, 0, body, out)
+	return c.doWith(ctx, method, path, nil, body, out)
 }
 
-// doWith is do with extra headers and wait on top of the request timeout.
-func (c *Client) doWith(ctx context.Context, method, path string, hdr http.Header, wait time.Duration, body, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout+wait)
+// doWith is do with extra headers.
+func (c *Client) doWith(ctx context.Context, method, path string, hdr http.Header, body, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var rd io.Reader
 	if body != nil {

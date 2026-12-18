@@ -140,7 +140,7 @@ func TestRequestLoopOverHTTP(t *testing.T) {
 	f, _ := haStream.next()
 	var frame requestFrameJSON
 	if f.event != "request" || json.Unmarshal([]byte(f.data), &frame) != nil || frame.ID != "r1" || frame.Attempt != 0 ||
-		frame.State != ReqWaiting || frame.Text != "list add-ons" || frame.SecretNames == nil {
+		frame.State != ReqWaiting || frame.Text != "list add-ons" {
 		t.Fatalf("frame %+v / %+v", f, frame)
 	}
 
@@ -181,43 +181,53 @@ func TestRequestLoopOverHTTP(t *testing.T) {
 		t.Fatalf("result frame %+v", f)
 	}
 
-	wr := lab.do(http.MethodGet, "/api/peer/requests/r1?wait=5", nil)
+	wr := lab.do(http.MethodGet, "/api/peer/requests/r1", nil)
 	var got requestJSON
 	if wr.status != http.StatusOK || json.Unmarshal(wr.body, &got) != nil || got.State != ReqDone ||
 		*got.Summary != "3 add-ons" || got.ExpiresAt != nil {
-		t.Fatalf("wait: %d %s", wr.status, wr.body)
+		t.Fatalf("request: %d %s", wr.status, wr.body)
 	}
 	if r := h.as(t, statusOnly).do(http.MethodGet, "/api/peer/requests/r1", nil); r.status != http.StatusForbidden {
 		t.Fatalf("third host read the request: %d %s", r.status, r.body)
 	}
 }
 
-// A wait returns as soon as the request ends.
-func TestWaitReturnsAtTheTransition(t *testing.T) {
+// WatchRequest returns as soon as the request ends.
+func TestWatchRequestReturnsAtTheTransition(t *testing.T) {
 	t.Parallel()
 	h, _ := reqHub(t)
 	h.hello(t, haCaller, haInst)
 	h.request(t, "r1", "homeassistant")
 	h.claim(t, "r1", 0)
+	started := make(chan struct{})
 	done := make(chan Request, 1)
 	go func() {
-		r, err := h.svc.Wait(context.Background(), homelab, "r1", MaxWait)
+		var last Request
+		once := false
+		err := h.svc.WatchRequest(context.Background(), homelab, "r1", 0, false, func(r Request) error {
+			last = r
+			if !once {
+				once = true
+				close(started)
+			}
+			return nil
+		}, func(Message) error { return nil })
 		if err != nil {
 			t.Error(err)
 		}
-		done <- r
+		done <- last
 	}()
-	time.Sleep(50 * time.Millisecond)
+	<-started
 	if _, _, err := h.svc.PostResult(context.Background(), haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, State: ReqFailed, Reason: FailNoOutput}); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case r := <-done:
 		if r.State != ReqFailed || r.Reason != FailNoOutput {
-			t.Fatalf("wait = %+v", r)
+			t.Fatalf("watch = %+v", r)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("wait did not return at the transition")
+		t.Fatal("watch did not return at the transition")
 	}
 }
 

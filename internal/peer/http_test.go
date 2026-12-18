@@ -276,30 +276,22 @@ func TestListActivityAcrossCircle(t *testing.T) {
 	}
 }
 
-// The removed secret handover: a secret, or a request or status carrying
-// its members, is refused with a 400 and leaves nothing behind.
-func TestSecretHandoverIsRefused(t *testing.T) {
+// A send with the removed secret kind is refused (403 not_permitted) and
+// leaves no outcome behind.
+func TestSecretKindIsRefused(t *testing.T) {
 	t.Parallel()
 	h := newHub(t)
 	a := h.as(t, homelab)
-	for name, body := range map[string]map[string]any{
-		"secret":            {"id": "x1", "kind": "secret", "target": "homeassistant", "name": "mqtt/P", "value": "v"},
-		"declared names":    {"id": "r1", "kind": "request", "target": "homeassistant", "text": "t", "secret_names": []string{"mqtt/P"}},
-		"status with value": {"id": "s1", "kind": "status", "target": "homeassistant", "phase": "info", "value": "v"},
-	} {
-		if r := a.send(body); r.status != http.StatusBadRequest || r.code() != "invalid_message" || bytes.Contains(r.body, []byte(`"v"`)) {
-			t.Errorf("%s: %d %s", name, r.status, r.body)
-		}
+	if r := a.send(map[string]any{"id": "x1", "kind": "secret", "target": "homeassistant"}); r.status != http.StatusForbidden || r.code() != "not_permitted" {
+		t.Fatalf("secret kind: %d %s", r.status, r.body)
 	}
 	if outs, _ := h.svc.Outcomes(context.Background(), 10); len(outs) != 0 {
 		t.Fatalf("outcome rows: %+v", outs)
 	}
 }
 
-// Wire compatibility: the JSON members of every agent answer are exactly
-// those the hub had in homelab-daemon (its OpenAPI schemas), so a deployed
-// peer binary of any version keeps decoding them.
-func TestWireMembersMatchTheOldAPI(t *testing.T) {
+// Wire shape of every agent answer.
+func TestWireMembers(t *testing.T) {
 	t.Parallel()
 	keys := func(v any) string {
 		raw, _ := json.Marshal(v)
@@ -318,12 +310,12 @@ func TestWireMembersMatchTheOldAPI(t *testing.T) {
 		want string
 	}{
 		"PeerRequest": {requestOut(Request{ID: "r"}), "allowance_seconds,allowance_usd,approval_cycles,attempt,claimed_at,created_at,delivered_at," +
-			"expires_at,fingerprint,id,instance,notified_at,parent_id,park_kind,park_reason,prompt_id,reason,result_secrets,secret_names," +
+			"expires_at,fingerprint,id,instance,notified_at,parent_id,park_kind,park_reason,prompt_id,reason," +
 			"sender,spent_usd,state,step,step_hash,summary,target,text,tool,updated_at,used_seconds"},
-		"PeerRequestFrame": {frameOut(Request{ID: "r", ExpiresAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,secret_names,sender,state,step_hash,target,text"},
+		"PeerRequestFrame": {frameOut(Request{ID: "r", ExpiresAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,sender,state,step_hash,target,text"},
 		"PeerMessage":      {messageOut(Message{ID: "m"}), "body,created_at,delivered,id,kind,phase,read,request_id,sender,seq,target"},
-		"PeerIdentity":     {identityOut(homelab, nil), "cancel,host,kinds,node,secrets"},
-		"PeerSendResult":   {sendResultJSON{}, "id,kind,outcome,reason,replayed"},
+		"PeerIdentity":     {identityOut(homelab, nil), "cancel,host,kinds,node"},
+		"PeerSendResult":   {sendResultJSON{}, "id,kind,outcome,replayed"},
 		"PeerClaimResult":  {claimResultJSON{}, "remaining_seconds,remaining_usd,request,run_token"},
 		"PeerResultAck":    {resultAckJSON{}, "discarded,request"},
 		"PeerActivity":     {activityJSON{}, "messages,requests"},
@@ -335,11 +327,6 @@ func TestWireMembersMatchTheOldAPI(t *testing.T) {
 	// A whole-request grant adds one member, only when there is one.
 	if got := keys(requestOut(Request{ID: "r", GrantedRound: 1})); !strings.Contains(got, ",granted,") {
 		t.Errorf("granted request members: %s", got)
-	}
-	// Lists are never null: older clients range over them.
-	raw, _ := json.Marshal(requestOut(Request{ID: "r"}))
-	if !bytes.Contains(raw, []byte(`"secret_names":[]`)) || !bytes.Contains(raw, []byte(`"result_secrets":[]`)) {
-		t.Errorf("request lists: %s", raw)
 	}
 }
 

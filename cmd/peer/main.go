@@ -346,9 +346,6 @@ func (e env) sendOutput(c *cli.Context, res peerclient.SendResult) error {
 		}{ok, res})
 	} else {
 		line := fmt.Sprintf("%s %s %s", res.Kind, res.ID, res.Outcome)
-		if res.Reason != nil {
-			line += ": " + *res.Reason
-		}
 		if res.Seq != nil {
 			line += fmt.Sprintf(" (seq %d)", *res.Seq)
 		}
@@ -480,8 +477,7 @@ func makeWaitStateKey(r peerclient.Request) waitStateKey {
 
 // waitFor streams state changes and linked progress notes until the request
 // ends, parks (with returnOnPark), or timeout passes. Exits 0 on done, 2 on
-// parked with --return-on-park, 1 otherwise. Falls back to WaitMarkRead
-// polling against older hubs without /events.
+// parked with --return-on-park, 1 otherwise.
 func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout time.Duration, returnOnPark bool) error {
 	deadline := time.Now().Add(timeout)
 	asJSON := jsonFlag(c)
@@ -492,7 +488,6 @@ func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout t
 		lastKey       waitStateKey
 		haveKey       bool
 		printedParked bool
-		usePoll       bool
 	)
 
 	handleMsg := func(m peerclient.Message) error {
@@ -558,65 +553,46 @@ func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout t
 	}
 
 	for {
-		left := time.Until(deadline)
-		if left <= 0 {
+		if time.Until(deadline) <= 0 {
 			break
 		}
-		if !usePoll {
-			wctx, cancel := context.WithDeadline(c.Context, deadline)
-			err := cl.WatchRequest(wctx, id, lastSeq, true, 0, handleState, handleMsg)
-			cancel()
-			if errors.Is(err, errStopWatch) || err == nil {
-				if haveReq && (lastReq.Terminal() || (returnOnPark && lastReq.State == peerclient.StateParked)) {
-					break
-				}
-				// Stream closed cleanly before terminal (e.g. hub restart); brief
-				// pause before reconnecting from lastSeq.
-				if c.Context.Err() != nil {
-					return c.Context.Err()
-				}
-				if !sleepUntil(c.Context, min(time.Second, time.Until(deadline))) {
-					return c.Context.Err()
-				}
-				continue
+		wctx, cancel := context.WithDeadline(c.Context, deadline)
+		err := cl.WatchRequest(wctx, id, lastSeq, true, 0, handleState, handleMsg)
+		cancel()
+		if errors.Is(err, errStopWatch) || err == nil {
+			if haveReq && (lastReq.Terminal() || (returnOnPark && lastReq.State == peerclient.StateParked)) {
+				break
 			}
-			if peerclient.IsProblem(err, "not_found") {
-				// Older hub without /events: fall back to bounded long-poll.
-				usePoll = true
-				continue
-			}
+			// Stream closed cleanly before terminal (e.g. hub restart); brief
+			// pause before reconnecting from lastSeq.
 			if c.Context.Err() != nil {
 				return c.Context.Err()
 			}
-			if errors.Is(err, context.DeadlineExceeded) || time.Now().After(deadline) {
-				break
+			if !sleepUntil(c.Context, min(time.Second, time.Until(deadline))) {
+				return c.Context.Err()
 			}
-			var u *peerclient.UnreachableError
-			var se *peerclient.StreamError
-			if errors.As(err, &u) || errors.As(err, &se) {
-				// Transient drop: brief pause then reconnect from lastSeq.
-				if !sleepUntil(c.Context, min(time.Second, time.Until(deadline))) {
-					return c.Context.Err()
-				}
-				continue
-			}
-			return fmt.Errorf("waiting for request %s: %w", id, err)
+			continue
 		}
-
-		// Fallback long-poll for older hubs.
-		r, err := cl.WaitMarkRead(c.Context, id, left)
-		if err != nil {
-			return fmt.Errorf("waiting for request %s: %w", id, err)
+		if c.Context.Err() != nil {
+			return c.Context.Err()
 		}
-		lastReq = r
-		haveReq = true
-		if r.Terminal() || (returnOnPark && r.State == peerclient.StateParked) || time.Until(deadline) < time.Second {
+		if errors.Is(err, context.DeadlineExceeded) || time.Now().After(deadline) {
 			break
 		}
+		var u *peerclient.UnreachableError
+		var se *peerclient.StreamError
+		if errors.As(err, &u) || errors.As(err, &se) {
+			// Transient drop: brief pause then reconnect from lastSeq.
+			if !sleepUntil(c.Context, min(time.Second, time.Until(deadline))) {
+				return c.Context.Err()
+			}
+			continue
+		}
+		return fmt.Errorf("waiting for request %s: %w", id, err)
 	}
 
 	if !haveReq {
-		r, err := cl.WaitMarkRead(c.Context, id, 0)
+		r, err := cl.Request(c.Context, id)
 		if err != nil {
 			return fmt.Errorf("waiting for request %s: %w", id, err)
 		}
@@ -674,7 +650,7 @@ func (e env) status(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	r, err := cl.Wait(c.Context, c.Args().First(), 0)
+	r, err := cl.Request(c.Context, c.Args().First())
 	if err != nil {
 		return err
 	}
@@ -795,9 +771,6 @@ func (e env) cancel(c *cli.Context) error {
 	}
 	r, err := cl.Cancel(c.Context, c.Args().First())
 	if err != nil {
-		if peerclient.IsProblem(err, "not_found") {
-			return errors.New("hub does not support cancel (upgrade peer-hub)")
-		}
 		return err
 	}
 	if jsonFlag(c) {
@@ -933,22 +906,9 @@ func (e env) list(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	host := c.String("host")
-	a, err := cl.ListFiltered(c.Context, c.Int("limit"), c.String("state"), host)
+	a, err := cl.ListFiltered(c.Context, c.Int("limit"), c.String("state"), c.String("host"))
 	if err != nil {
 		return err
-	}
-	// Client-side host filter in case we're talking to an older hub that
-	// ignores ?host=.
-	if host != "" {
-		filtered := make([]json.RawMessage, 0, len(a.Requests))
-		for _, raw := range a.Requests {
-			var r struct{ Sender, Target string }
-			if json.Unmarshal(raw, &r) == nil && (r.Sender == host || r.Target == host) {
-				filtered = append(filtered, raw)
-			}
-		}
-		a.Requests = filtered
 	}
 	if jsonFlag(c) {
 		writeJSON(e.out, map[string]any{"success": true, "requests": a.Requests, "messages": a.Messages})

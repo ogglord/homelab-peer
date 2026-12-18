@@ -101,7 +101,6 @@ func TestServiceConfigFile(t *testing.T) {
 		"deny": ["Bash(rm:*)"],
 		"policy_file": "policy.json",
 		"model": "sonnet",
-		"max_budget_usd": 1.5,
 		"home": "home",
 		"claude": "bin/claude",
 		"checkout": "/srv/checkout"
@@ -133,7 +132,7 @@ func TestServiceConfigFile(t *testing.T) {
 func TestServiceFlagsOverrideFile(t *testing.T) {
 	dir := serviceEnv(t)
 	cfg := writeFile(t, filepath.Join(dir, "peer.json"),
-		`{"hub":"http://file:7790","allow":["Bash(a:*)"],"deny":["Bash(rm:*)"],"model":"sonnet","max_budget_usd":1}`)
+		`{"hub":"http://file:7790","allow":["Bash(a:*)"],"deny":["Bash(rm:*)"],"model":"sonnet"}`)
 	got := captureService(t)
 	r := peerCmd("", serviceArgs(dir, "--config", cfg, "--hub", "http://flag:7790",
 		"--allow", "Bash(b:*)", "--model", "opus")...)

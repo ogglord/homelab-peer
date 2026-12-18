@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ogglord/homelab-peer/internal/httpx"
 )
@@ -154,7 +153,7 @@ func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 		"POST /peer/claim":                 svc.httpClaim,
 		"POST /peer/park":                  svc.httpPark,
 		"POST /peer/result":                svc.httpResult,
-		"GET /peer/requests/{id}":          svc.httpWait,
+		"GET /peer/requests/{id}":          svc.httpRequest,
 		"GET /peer/requests/{id}/detail":   svc.httpRequestDetail,
 		"POST /peer/requests/{id}/cancel":  svc.httpCancel,
 	}
@@ -215,7 +214,6 @@ func (s *Service) httpSend(r *http.Request, c Caller) (any, error) {
 	res, err := s.Send(r.Context(), c, Send{
 		ID: b.ID, Kind: b.Kind, Sender: b.Sender, Target: b.Target, Phase: b.Phase, Body: b.Body,
 		RequestID: b.RequestID, Text: b.Text, Repo: b.Repo, RunToken: r.Header.Get("X-Peer-Run-Token"),
-		Legacy: b.Name != "" || b.Value != "" || len(b.SecretNames) > 0,
 	})
 	if err != nil {
 		return nil, err
@@ -339,17 +337,10 @@ func (s *Service) httpResult(r *http.Request, c Caller) (any, error) {
 	return resultAckJSON{Request: requestOut(req), Discarded: discarded}, nil
 }
 
-func (s *Service) httpWait(r *http.Request, c Caller) (any, error) {
-	wait, err := queryInt(r, "wait", 0)
+func (s *Service) httpRequest(r *http.Request, c Caller) (any, error) {
+	req, err := s.Request(r.Context(), c, r.PathValue("id"))
 	if err != nil {
 		return nil, err
-	}
-	req, err := s.Wait(r.Context(), c, r.PathValue("id"), time.Duration(wait)*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	if r.URL.Query().Get("mark_read") == "1" && req.State.Terminal() && req.Sender == c.Host {
-		_ = s.MarkResultRead(r.Context(), c, req.ID)
 	}
 	return requestOut(req), nil
 }

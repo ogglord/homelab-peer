@@ -2,11 +2,7 @@ package peer
 
 import "time"
 
-// Wire types of the agent operations. They keep the JSON of the hub's
-// earlier home in homelab-daemon field for field, so a deployed `peer`
-// binary of any version keeps working: null where that API had null,
-// [] where it had a list, and the removed secret handover's members as
-// empty lists or nulls.
+// Wire types of the agent operations.
 
 type helloBody struct {
 	Instance       string    `json:"instance"`
@@ -18,11 +14,10 @@ type helloBody struct {
 }
 
 type identityJSON struct {
-	Node    string   `json:"node"`
-	Host    string   `json:"host"`
-	Kinds   []Kind   `json:"kinds"`
-	Secrets []string `json:"secrets"` // always empty
-	Cancel  []string `json:"cancel"`
+	Node   string   `json:"node"`
+	Host   string   `json:"host"`
+	Kinds  []Kind   `json:"kinds"`
+	Cancel []string `json:"cancel"`
 }
 
 type sendBody struct {
@@ -35,17 +30,12 @@ type sendBody struct {
 	RequestID string `json:"request_id,omitempty"`
 	Text      string `json:"text,omitempty"`
 	Repo      string `json:"repo,omitempty"`
-	// The removed secret handover: any of them refuses the send.
-	Name        string   `json:"name,omitempty"`
-	Value       string   `json:"value,omitempty"`
-	SecretNames []string `json:"secret_names,omitempty"`
 }
 
 type sendResultJSON struct {
 	ID       string       `json:"id"`
 	Kind     Kind         `json:"kind"`
 	Outcome  OutcomeState `json:"outcome"`
-	Reason   *string      `json:"reason"` // always null
 	Replayed bool         `json:"replayed"`
 	Seq      *int64       `json:"seq,omitempty"`
 }
@@ -80,21 +70,18 @@ type parkBody struct {
 	StepHash    string   `json:"step_hash,omitempty"` // ignored: the hub hashes the step it stores
 	Tool        string   `json:"tool,omitempty"`
 	UsedSeconds int64    `json:"used_seconds,omitempty"`
-	Grantable   bool     `json:"grantable,omitempty"` // the untrusted-sender rule parked it (grant.go); older hubs ignore it
+	Grantable   bool     `json:"grantable,omitempty"` // the untrusted-sender rule parked it (grant.go)
 }
 
 type resultPostBody struct {
-	Attempt   int64        `json:"attempt"`
-	Instance  string       `json:"instance"`
-	Outcome   RequestState `json:"outcome"`
-	Reason    FailReason   `json:"reason,omitempty"`
-	RequestID string       `json:"request_id"`
-	// SecretNames is ignored: older listeners still send the names their
-	// run claims it sent.
-	SecretNames []string `json:"secret_names,omitempty"`
-	SpentUSD    float64  `json:"spent_usd,omitempty"`
-	Summary     string   `json:"summary,omitempty"`
-	UsedSeconds int64    `json:"used_seconds,omitempty"`
+	Attempt     int64        `json:"attempt"`
+	Instance    string       `json:"instance"`
+	Outcome     RequestState `json:"outcome"`
+	Reason      FailReason   `json:"reason,omitempty"`
+	RequestID   string       `json:"request_id"`
+	SpentUSD    float64      `json:"spent_usd,omitempty"`
+	Summary     string       `json:"summary,omitempty"`
+	UsedSeconds int64        `json:"used_seconds,omitempty"`
 }
 
 type resultAckJSON struct {
@@ -122,7 +109,6 @@ type requestJSON struct {
 	Target           string       `json:"target"`
 	Text             string       `json:"text"`
 	Repo             *string      `json:"repo,omitempty"`
-	SecretNames      []string     `json:"secret_names"` // always empty
 	State            RequestState `json:"state"`
 	Attempt          int64        `json:"attempt"`
 	Instance         *string      `json:"instance"`
@@ -131,7 +117,6 @@ type requestJSON struct {
 	Step             *string      `json:"step"`
 	StepHash         *string      `json:"step_hash"`
 	Summary          *string      `json:"summary"`
-	ResultSecrets    []string     `json:"result_secrets"` // always empty
 	Reason           *FailReason  `json:"reason"`
 	CreatedAt        time.Time    `json:"created_at"`
 	UpdatedAt        time.Time    `json:"updated_at"`
@@ -150,8 +135,7 @@ type requestJSON struct {
 	AllowanceSeconds int64        `json:"allowance_seconds"`
 	// Granted: the request holds a whole-request approval
 	// (docs/whole-request-approval.md); a listener's runs of it then skip
-	// the untrusted-sender rule. Present only when true, so a request
-	// without one keeps the old API's members; older listeners ignore it.
+	// the untrusted-sender rule.
 	Granted bool `json:"granted,omitempty"`
 }
 
@@ -162,7 +146,6 @@ type requestFrameJSON struct {
 	Target         string       `json:"target"`
 	Text           string       `json:"text"`
 	Repo           *string      `json:"repo,omitempty"`
-	SecretNames    []string     `json:"secret_names"` // always empty
 	State          RequestState `json:"state"`
 	Attempt        int64        `json:"attempt"`
 	ApprovalCycles int64        `json:"approval_cycles"`
@@ -266,10 +249,10 @@ func messagesOut(ms []Message) []messageJSON {
 
 func requestOut(r Request) requestJSON {
 	out := requestJSON{
-		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo), SecretNames: []string{},
+		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
 		State: r.State, Attempt: r.Attempt, Instance: optional(r.Instance),
 		ApprovalCycles: r.ApprovalCycles, Tool: optional(r.Tool), Step: optional(r.Step), StepHash: optional(r.StepHash),
-		Summary: optional(r.Summary), ResultSecrets: []string{}, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		Summary: optional(r.Summary), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 		DeliveredAt: timeOut(r.DeliveredAt), ClaimedAt: timeOut(r.ClaimedAt), ExpiresAt: timeOut(r.ExpiresAt),
 		NotifiedAt: timeOut(r.NotifiedAt), ParentID: optional(r.ParentID), Fingerprint: optional(r.Fingerprint),
 		ParkReason: optional(r.ParkReason), PromptID: optional(r.PromptID),
@@ -297,7 +280,7 @@ func requestsOut(rs []Request) []requestJSON {
 
 func frameOut(r Request) requestFrameJSON {
 	return requestFrameJSON{
-		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo), SecretNames: []string{},
+		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
 		State: r.State, Attempt: r.Attempt, ApprovalCycles: r.ApprovalCycles,
 		StepHash: optional(r.StepHash), ParentID: optional(r.ParentID), CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt,
 	}
@@ -311,7 +294,7 @@ func identityOut(c Caller, cancel []string) identityJSON {
 	if cancel == nil {
 		cancel = []string{}
 	}
-	return identityJSON{Node: c.Node, Host: c.Host, Kinds: kinds, Secrets: []string{}, Cancel: cancel}
+	return identityJSON{Node: c.Node, Host: c.Host, Kinds: kinds, Cancel: cancel}
 }
 
 func timeOut(t time.Time) *time.Time {

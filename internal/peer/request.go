@@ -119,8 +119,6 @@ const (
 	ListenerLostAfter = 10 * time.Minute
 	// ClaimTimeout: a delivered request nobody claimed goes back to the queue.
 	ClaimTimeout = 5 * time.Minute
-	// MaxWait bounds a wait.
-	MaxWait = 60 * time.Second
 	// SweepEvery is the service's background sweep interval.
 	SweepEvery = time.Minute
 )
@@ -620,30 +618,9 @@ func (s *Service) Cancel(ctx context.Context, c Caller, id string) (Request, err
 
 // ── reading ─────────────────────────────────────────────────────────────
 
-// Wait returns request id once it is terminal or after wait (at most
-// MaxWait), whichever comes first. Only its sender or target may read it.
-func (s *Service) Wait(ctx context.Context, c Caller, id string, wait time.Duration) (Request, error) {
-	wait = min(max(wait, 0), MaxWait)
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	for {
-		r, err := s.readRequest(ctx, c, id)
-		if err != nil || r.State.Terminal() || wait == 0 {
-			return r, err
-		}
-		ch := s.watch(id)
-		// Re-read after watching, so a change in between is not missed.
-		if r, err = s.readRequest(ctx, c, id); err != nil || r.State.Terminal() {
-			return r, err
-		}
-		select {
-		case <-ch:
-		case <-timer.C:
-			return s.readRequest(ctx, c, id)
-		case <-ctx.Done():
-			return Request{}, ctx.Err()
-		}
-	}
+// Request returns request id. Only its sender or target may read it.
+func (s *Service) Request(ctx context.Context, c Caller, id string) (Request, error) {
+	return s.readRequest(ctx, c, id)
 }
 
 func (s *Service) readRequest(ctx context.Context, c Caller, id string) (Request, error) {
@@ -671,12 +648,6 @@ func (s *Service) RequestDetail(ctx context.Context, c Caller, id string) (Reque
 		return Request{}, nil, err
 	}
 	return r, msgs, nil
-}
-
-// MarkResultRead marks any unread result message for request id addressed to
-// c's host as read.
-func (s *Service) MarkResultRead(ctx context.Context, c Caller, id string) error {
-	return s.st.MarkRequestResultRead(ctx, id, c.Host)
 }
 
 type requestStateKey struct {

@@ -62,7 +62,7 @@ func serviceCommand(e env) *cli.Command {
 			"(5 s doubling to 5 min), stops for good when a newer listener for this host supersedes it, and stops the " +
 			"listener on SIGTERM or SIGINT.\n\n" +
 			"Settings come from flags, then the config file, then PEER_HUB_URL for the hub. The config file is JSON " +
-			"with the fields hub, allow, deny, policy_file, model, max_budget_usd (ignored), log, home, claude, checkout and " +
+			"with the fields hub, allow, deny, policy_file, model, log, home, claude, checkout and " +
 			"restart_on_upgrade; relative paths in " +
 			"it are relative to its directory.\n\n" +
 			"claude \"auto\" (the default) looks on PATH, then at $HOME/.local/bin/claude, then at " + dataHomeClaude +
@@ -97,18 +97,17 @@ func serviceCommand(e env) *cli.Command {
 
 // serviceFile is peer.json.
 type serviceFile struct {
-	Hub          string            `json:"hub"`
-	Allow        []string          `json:"allow"`
-	Deny         []string          `json:"deny"`
-	PolicyFile   string            `json:"policy_file"`
-	Model        string            `json:"model"`
-	MaxBudgetUSD *float64          `json:"max_budget_usd"` // accepted from older peer.json files and ignored
-	Log          string            `json:"log"`
-	Home         string            `json:"home"`
-	Claude       string            `json:"claude"`
-	Checkout     string            `json:"checkout"`
-	Checkouts    map[string]string `json:"checkouts"`
-	Description  string            `json:"description"`
+	Hub         string            `json:"hub"`
+	Allow       []string          `json:"allow"`
+	Deny        []string          `json:"deny"`
+	PolicyFile  string            `json:"policy_file"`
+	Model       string            `json:"model"`
+	Log         string            `json:"log"`
+	Home        string            `json:"home"`
+	Claude      string            `json:"claude"`
+	Checkout    string            `json:"checkout"`
+	Checkouts   map[string]string `json:"checkouts"`
+	Description string            `json:"description"`
 	// RestartOnUpgrade is listen's --restart-on-upgrade.
 	RestartOnUpgrade string `json:"restart_on_upgrade"`
 }

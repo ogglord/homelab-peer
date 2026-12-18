@@ -1,8 +1,7 @@
 -- The peer hub's schema at PRAGMA user_version 2 (internal/store). It is
--- applied once to an empty database; one at version 1 is rebuilt to it
--- (migrate1to2). The additive steps in db/migrations follow. A change is a
--- new step there, or, when an older binary could not run on it, a new
--- user_version; never an edit of this file once deployed.
+-- applied once to an empty database, and the steps in db/migrations follow.
+-- A change is a new step there (which may rebuild a table; back up the
+-- database first), never an edit of this file once deployed.
 --
 -- Every TEXT column is an enum (CHECK ... IN) or length-bounded. No column
 -- holds a secret value: the hub hands none over.
