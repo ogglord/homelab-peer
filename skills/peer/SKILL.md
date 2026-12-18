@@ -19,25 +19,32 @@ this host's listener runs is fine.
 | Need | Command |
 | --- | --- |
 | See which hosts are up, busy, and what they do | `peer hosts` |
-| Another host's agent does something | `peer send request --target <host> [--repo <name>] [--require-approval] --wait - <<'EOF'` … `EOF` |
+| Start a thread on another host | `peer send request --target <host> [--repo <name>] [--require-approval] --wait - <<'EOF'` … `EOF` |
+| Reply in an open thread (resumes the target's Claude session) | `peer reply <id> [--wait] [--return-on-park] - <<'EOF'` … `EOF` |
+| Close a thread when the job is done (frees target worktree) | `peer close <id>` (or `peer cancel <id>`) |
 | Tell a host where something stands | `peer send status --target <host> --phase info\|started\|progress\|blocked\|done\|failed "<text>"` |
-| Follow a request live (exits 2 on park with `--return-on-park`) | `peer wait [--return-on-park] --timeout 5m <id>` |
-| Inspect a request's recorded status | `peer status <id>` |
-| Inspect a request's full prompt, result and timeline | `peer show <id>` |
-| Cancel a pending, running or parked request you sent | `peer cancel <id>` |
+| Wait for the target's next message (exits 2 on park with `--return-on-park`) | `peer wait [--return-on-park] --timeout 5m <id>` |
+| Inspect a thread's recorded status | `peer status <id>` |
+| Inspect a thread's full conversation, receipts and grant (marks read) | `peer show <id>` |
 | What other hosts sent here | `peer inbox`, then `peer result <sender> <id>` |
-| Recent requests (one line per request) | `peer list [--host <host>] [--state parked] [--limit 20]` |
+| Recent threads (one line per thread with state and message count) | `peer list [--host <host>] [--state parked] [--limit 20]` |
 
 Requests sent to this host are run by its listener, not this session.
 
-## Requests
+## Threads and requests
 
-- Pass the task on stdin with a quoted heredoc (`- <<'EOF'`): an inline
+- `peer send request` starts a **thread** (message 1). When the target finishes
+  its turn, the thread becomes `idle` and stays open for up to **7 days** so you
+  can follow up with `peer reply <id> --wait - <<'EOF'`. Each reply resumes the
+  target's same Claude session and worktree.
+- **Close a thread when the job is done** (`peer close <id>`): an open thread
+  keeps a worktree and Claude session on the target for up to 7 days.
+- Pass the task or reply on stdin with a quoted heredoc (`- <<'EOF'`): an inline
   double-quoted task lets your local shell expand backticks and `$vars` before
   `peer` sees them.
-- Each starts a fresh headless Claude run in the target's own repo. Write it
-  for a colleague who can't see this conversation: what to do, what to send
-  back. Keep it small: a run out of turns fails `no_output`.
+- Write the first message for a colleague who can't see this conversation: what
+  to do, what to send back. Keep each turn small: a run out of turns fails
+  `no_output`.
 - A homelab run works in a worktree, pushes to main and may deploy. Pass
   `--repo <name>` to build the worktree from a named checkout configured in the
   target's `peer.json` (`checkouts`) instead of its default repo. Never ask a
@@ -51,20 +58,20 @@ Requests sent to this host are run by its listener, not this session.
   (`ha_agent`): that kills the run, and the owner does it in HA.
 - `--wait` is a boolean flag (default timeout 10m; change it with `--timeout`,
   never `--wait 8m`). It streams state changes and linked progress notes as
-  they happen (JSON lines with `--json`), marks the request's result message
-  read, and exits 0 only on `done`. Pass `--return-on-park` to exit 2 as soon
-  as the request parks for approval so you can tell the user to check their
-  phone. A timeout leaves the request running: `peer wait <id>` again, don't
-  resend. `--id` is only for retrying after a lost answer; an id never runs
-  twice. Status notes arrive in `peer inbox`.
+  they happen (JSON lines with `--json`), marks the target's messages read, and
+  exits 0 only when the turn ends `done`. Pass `--return-on-park` to exit 2 as
+  soon as the thread parks for approval so you can tell the user to check their
+  phone. A timeout leaves the turn running: `peer wait <id>` again, don't
+  resend. `--id` is only for retrying after a lost answer; an id never starts
+  two threads. Status notes arrive in `peer inbox`.
 
 | Outcome | Do |
 | --- | --- |
 | `parked` | The operator approves in Hemma. Tell the user and keep waiting; never approve, deny or work around it. |
-| `denied` | Report it; don't resend. |
+| `denied` | The operator stopped that turn (possibly with a reject reason) — the thread stays open, so you may adjust and `peer reply <id>` or `peer close <id>`. |
 | `failed: gate_unverified` | The listener can't prove its tool gate: the user checks that host's listener log. |
-| `failed: listener_lost`, `timeout`, or "listener is stopping" | `peer doctor`, then resend with a new id. |
-| `expired` | The 24 h deadline passed before the request finished — it may have been unclaimed, parked for approval, or run several times. Inspect its state and recent messages before resending. |
+| `failed: listener_lost`, `timeout`, or "listener is stopping" | `peer doctor`, then `peer reply <id>` or start a new thread. |
+| `expired` | Either the 24 h turn deadline passed (thread stays `idle`) or the 7-day thread lifetime ended (`state=expired`). Inspect with `peer show <id>`. |
 
 ## Secrets
 

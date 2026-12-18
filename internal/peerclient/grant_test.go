@@ -123,7 +123,7 @@ func TestRunGranted(t *testing.T) {
 	o = h.runSpec(t, peerclient.RunSpec{Envelope: granted, Text: text})
 	rec := h.seen(t)
 	if o.State != peerclient.RunDone || rec.Env[peerclient.EnvRequestGranted] != "1" ||
-		!strings.Contains(strings.Join(rec.Argv, " "), "Whole request approved") {
+		!strings.Contains(strings.Join(rec.Argv, " "), "Whole thread approved") {
 		t.Fatalf("granted: %+v env %q", o, rec.Env[peerclient.EnvRequestGranted])
 	}
 
@@ -171,17 +171,21 @@ func TestRunWholeRequestApprovalLoop(t *testing.T) {
 	r.hub.Request(haSender, "req-ha", "homelab", "check the disks")
 	r.eventually(t, "the request to park", func() bool { return r.hub.Get("req-ha").State == peer.ReqParked })
 	parked := r.hub.Get("req-ha")
-	if !parked.ParkGrantable || !peer.WholeRequestOffered(parked) || parked.Step != `Bash {"command":"hostname"}` {
-		t.Fatalf("park: %+v", parked)
-	}
-	if _, err := r.hub.Decide(parked, true, hemma.ScopeRequest); err != nil {
+	msgs, err := r.hub.Service().ThreadMessagesForPage(context.Background(), "req-ha")
+	if err != nil {
 		t.Fatal(err)
 	}
-	r.eventually(t, "the granted run to finish", func() bool { return r.hub.Get("req-ha").State.Terminal() })
+	if !parked.ParkGrantable || !peer.WholeThreadOffered(parked, msgs) || parked.Step != `Bash {"command":"hostname"}` {
+		t.Fatalf("park: %+v", parked)
+	}
+	if _, err := r.hub.Decide(parked, true, hemma.ScopeThread); err != nil {
+		t.Fatal(err)
+	}
+	r.eventually(t, "the granted run to finish", func() bool { return r.hub.Get("req-ha").State == peer.ReqIdle })
 	got := r.hub.Get("req-ha")
 	rec := h.seen(t)
-	if got.State != peer.ReqDone || got.ApprovalCycles != 1 || !got.Granted() {
-		t.Fatalf("request %s cycles %d granted %v\nlog:\n%s", got.State, got.ApprovalCycles, got.Granted(), r.logs.String())
+	if got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnDone || got.ApprovalCycles != 1 || !got.Granted() {
+		t.Fatalf("request %s outcome %s cycles %d granted %v\nlog:\n%s", got.State, got.LastTurnOutcome, got.ApprovalCycles, got.Granted(), r.logs.String())
 	}
 	if rec.Env[peerclient.EnvRequestGranted] != "1" || len(rec.Outputs) != 2 || len(rec.Denied) != 0 {
 		t.Fatalf("granted run: env %q outputs %q denied %q", rec.Env[peerclient.EnvRequestGranted], rec.Outputs, rec.Denied)
@@ -270,17 +274,21 @@ func TestRequireApprovalHookAndLoop(t *testing.T) {
 	}
 	r.eventually(t, "the request to park", func() bool { return r.hub.Get("req-devbox-ra").State == peer.ReqParked })
 	parked := r.hub.Get("req-devbox-ra")
-	if !parked.RequireApproval || !parked.ParkGrantable || !peer.WholeRequestOffered(parked) || parked.Step != `Bash {"command":"uptime"}` {
-		t.Fatalf("park: %+v", parked)
-	}
-	if _, err := r.hub.Decide(parked, true, hemma.ScopeRequest); err != nil {
+	msgs, err := r.hub.Service().ThreadMessagesForPage(context.Background(), "req-devbox-ra")
+	if err != nil {
 		t.Fatal(err)
 	}
-	r.eventually(t, "the granted run to finish", func() bool { return r.hub.Get("req-devbox-ra").State.Terminal() })
+	if !parked.RequireApproval || !parked.ParkGrantable || !peer.WholeThreadOffered(parked, msgs) || parked.Step != `Bash {"command":"uptime"}` {
+		t.Fatalf("park: %+v", parked)
+	}
+	if _, err := r.hub.Decide(parked, true, hemma.ScopeThread); err != nil {
+		t.Fatal(err)
+	}
+	r.eventually(t, "the granted run to finish", func() bool { return r.hub.Get("req-devbox-ra").State == peer.ReqIdle })
 	got := r.hub.Get("req-devbox-ra")
 	rec := h.seen(t)
-	if got.State != peer.ReqDone || got.ApprovalCycles != 1 || !got.Granted() {
-		t.Fatalf("request %s cycles %d granted %v\nlog:\n%s", got.State, got.ApprovalCycles, got.Granted(), r.logs.String())
+	if got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnDone || got.ApprovalCycles != 1 || !got.Granted() {
+		t.Fatalf("request %s outcome %s cycles %d granted %v\nlog:\n%s", got.State, got.LastTurnOutcome, got.ApprovalCycles, got.Granted(), r.logs.String())
 	}
 	if rec.Env[peerclient.EnvRequireApproval] != "1" || rec.Env[peerclient.EnvRequestGranted] != "1" || len(rec.Outputs) != 2 || len(rec.Denied) != 0 {
 		t.Fatalf("granted run: env %+v outputs %q denied %q", rec.Env, rec.Outputs, rec.Denied)

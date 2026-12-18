@@ -10,40 +10,52 @@ import (
 	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
-func TestWholeRequestOffered(t *testing.T) {
+func TestWholeThreadOffered(t *testing.T) {
 	t.Parallel()
 	base := Request{ID: "r1", Sender: "homeassistant", Target: "homelab", Text: "check the disks",
-		State: ReqParked, ParkKind: ParkStep, ParkGrantable: true}
-	if !WholeRequestOffered(base) {
+		State: ReqParked, ParkKind: ParkStep, ParkGrantable: true, ParkedSeq: 1}
+	msg1 := func(text string) []ThreadMessage {
+		return []ThreadMessage{{ThreadID: "r1", Seq: 1, Side: SideStarter, Text: text}}
+	}
+	if !WholeThreadOffered(base, msg1(base.Text)) {
 		t.Fatal("a grantable step park is not offered")
 	}
 	at := func(n int) string { return strings.Repeat("a", n) }
-	for name, change := range map[string]func(*Request){
-		"not grantable":         func(r *Request) { r.ParkGrantable = false },
-		"limit park":            func(r *Request) { r.ParkKind = ParkLimit },
-		"granted already":       func(r *Request) { r.GrantedRound = 1 },
-		"approved, not parked":  func(r *Request) { r.State = ReqApproved },
-		"text over 4000 units":  func(r *Request) { r.Text = strings.Repeat("😀", 2000) + "a" },
-		"invalid UTF-8":         func(r *Request) { r.Text = "a\xffb" },
-		"sender with a space":   func(r *Request) { r.Sender = "home assistant" },
-		"host with a newline":   func(r *Request) { r.Target = "homelab\nx" },
-		"id of 65 characters":   func(r *Request) { r.ID = at(65) },
-		"empty sender":          func(r *Request) { r.Sender = "" },
-		"trusted sender":        func(r *Request) { r.Sender = "homelab" },
-		"non-ASCII target name": func(r *Request) { r.Target = "hömelab" },
-		"tag characters":        func(r *Request) { r.Text = "check the disks\U000E0072\U000E006D" },
-		"zero-width space":      func(r *Request) { r.Text = "check\u200bthe disks" },
-		"bidi override":         func(r *Request) { r.Text = "check \u202edisks" },
-		"control character":     func(r *Request) { r.Text = "check\rthe disks" },
-		"private use":           func(r *Request) { r.Text = "check \ue000" },
-		"em space":              func(r *Request) { r.Text = "check\u2003the disks" },
-		"hangul filler":         func(r *Request) { r.Text = "check\n\u3164\n\u3164\nrm -rf /" },
-		"two blank lines":       func(r *Request) { r.Text = "check the disks\n\n \nthen rm -rf /" },
-		"17 spaces":             func(r *Request) { r.Text = "check" + strings.Repeat(" ", 17) + "x" },
+	for name, change := range map[string]func(*Request, *[]ThreadMessage){
+		"not grantable":         func(r *Request, _ *[]ThreadMessage) { r.ParkGrantable = false },
+		"limit park":            func(r *Request, _ *[]ThreadMessage) { r.ParkKind = ParkLimit },
+		"granted already":       func(r *Request, _ *[]ThreadMessage) { r.GrantedRound = 1 },
+		"approved, not parked":  func(r *Request, _ *[]ThreadMessage) { r.State = ReqApproved },
+		"text over 4000 units":  func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = strings.Repeat("😀", 2000) + "a" },
+		"invalid UTF-8":         func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "a\xffb" },
+		"sender with a space":   func(r *Request, _ *[]ThreadMessage) { r.Sender = "home assistant" },
+		"host with a newline":   func(r *Request, _ *[]ThreadMessage) { r.Target = "homelab\nx" },
+		"id of 65 characters":   func(r *Request, _ *[]ThreadMessage) { r.ID = at(65) },
+		"empty sender":          func(r *Request, _ *[]ThreadMessage) { r.Sender = "" },
+		"trusted sender":        func(r *Request, _ *[]ThreadMessage) { r.Sender = "homelab" },
+		"non-ASCII target name": func(r *Request, _ *[]ThreadMessage) { r.Target = "hömelab" },
+		"tag characters":        func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check the disks\U000E0072\U000E006D" },
+		"zero-width space":      func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check\u200bthe disks" },
+		"bidi override":         func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check \u202edisks" },
+		"control character":     func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check\rthe disks" },
+		"private use":           func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check \ue000" },
+		"em space":              func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check\u2003the disks" },
+		"hangul filler":         func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check\n\u3164\n\u3164\nrm -rf /" },
+		"two blank lines":       func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check the disks\n\n \nthen rm -rf /" },
+		"17 spaces":             func(_ *Request, ms *[]ThreadMessage) { (*ms)[0].Text = "check" + strings.Repeat(" ", 17) + "x" },
+		"no starter messages":   func(_ *Request, ms *[]ThreadMessage) { *ms = nil },
+		"21 starter messages": func(r *Request, ms *[]ThreadMessage) {
+			r.ParkedSeq = 21
+			*ms = nil
+			for i := int64(1); i <= 21; i++ {
+				*ms = append(*ms, ThreadMessage{ThreadID: "r1", Seq: i, Side: SideStarter, Text: "ok"})
+			}
+		},
 	} {
 		r := base
-		change(&r)
-		if WholeRequestOffered(r) {
+		ms := msg1(base.Text)
+		change(&r, &ms)
+		if WholeThreadOffered(r, ms) {
 			t.Errorf("%s: offered", name)
 		}
 	}
@@ -51,33 +63,29 @@ func TestWholeRequestOffered(t *testing.T) {
 		"", "Kolla diskutrymmet på homelab.\n\nSvara med det du hittar.\n",
 		"step 1:\n\tgit log -5\n" + strings.Repeat(" ", 16) + "indented", "日本語のテキスト ✓",
 	} {
-		r := base
-		r.Text = text
-		if !WholeRequestOffered(r) {
+		if !WholeThreadOffered(base, msg1(text)) {
 			t.Errorf("text %q: not offered", text)
 		}
 	}
 	r := base
-	r.Text, r.ID = strings.Repeat("😀", 2000), at(64)
-	if !WholeRequestOffered(r) {
+	r.ID = at(64)
+	if !WholeThreadOffered(r, msg1(strings.Repeat("😀", 2000))) {
 		t.Error("exactly 4000 UTF-16 units and a 64-character id: not offered")
 	}
-	// A trusted sender with RequireApproval gets the same whole-request offer
-	// and PlainText / FitsPromptText checks as UntrustedSender.
+	// Trusted sender with RequireApproval gets the same whole-thread offer.
 	trusted := base
 	trusted.Sender, trusted.RequireApproval = "devbox", true
-	if !WholeRequestOffered(trusted) {
+	if !WholeThreadOffered(trusted, msg1("check the disks")) {
 		t.Error("trusted sender with RequireApproval: not offered")
 	}
-	trusted.Text = "check\u200bthe disks"
-	if WholeRequestOffered(trusted) {
+	if WholeThreadOffered(trusted, msg1("check\u200bthe disks")) {
 		t.Error("trusted sender with RequireApproval and non-PlainText: offered")
 	}
 }
 
 var haSender = caller(UntrustedSender, allKinds)
 
-// haRequest sends request id from Home Assistant (UntrustedSender) to homelab.
+// haRequest sends thread id from Home Assistant (UntrustedSender) to homelab.
 func (h *hub) haRequest(t *testing.T, id string) {
 	t.Helper()
 	res, err := h.svc.Send(context.Background(), haSender, Send{ID: id, Kind: KindRequest, Target: "homelab", Text: "list add-ons"})
@@ -93,11 +101,11 @@ const labInst = "lab-1"
 func (h *hub) parkGrantable(t *testing.T, target Caller, inst, id, step string, grantable bool) Request {
 	t.Helper()
 	at := h.req(t, id).Attempt
-	_, token, err := h.svc.Claim(context.Background(), target, id, at, inst)
+	co, err := h.svc.Claim(context.Background(), target, id, at, inst, false)
 	if err != nil {
 		t.Fatalf("claim %s: %v", id, err)
 	}
-	r, err := h.svc.Park(context.Background(), target, ParkIn{ID: id, Instance: inst, Token: token, Attempt: at + 1,
+	r, err := h.svc.Park(context.Background(), target, ParkIn{ID: id, Instance: inst, Token: co.RunToken, Attempt: at + 1,
 		Tool: "Bash", Step: step, Grantable: grantable})
 	if err != nil {
 		t.Fatal(err)
@@ -105,11 +113,19 @@ func (h *hub) parkGrantable(t *testing.T, target Caller, inst, id, step string, 
 	return r
 }
 
-// A whole-request approval: refused unless the park offers it and the
-// phone's v2 signature binds the stored request's content; applied, it
-// approves the step once and grants the request, which later rounds cannot
-// grant again.
-func TestWholeRequestApproval(t *testing.T) {
+func (h *hub) tmsgs(t *testing.T, id string) []ThreadMessage {
+	t.Helper()
+	ms, err := h.svc.st.ThreadMessages(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ms
+}
+
+// A whole-thread approval: refused unless the park offers it and the phone's
+// v2 signature binds the stored starter messages; applied, it approves the
+// step once and grants the thread, which later rounds cannot grant again.
+func TestWholeThreadApproval(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	h, clk := reqHub(t)
@@ -117,7 +133,8 @@ func TestWholeRequestApproval(t *testing.T) {
 	h.hello(t, haCaller, haInst)
 	h.haRequest(t, "r1")
 	parked := h.parkGrantable(t, homelab, labInst, "r1", testStep, true)
-	if !parked.ParkGrantable || !WholeRequestOffered(parked) {
+	msgs1 := h.tmsgs(t, "r1")
+	if !parked.ParkGrantable || !WholeThreadOffered(parked, msgs1) {
 		t.Fatalf("grantable park: %+v", parked)
 	}
 	exp := clk.now().Add(time.Minute)
@@ -131,81 +148,80 @@ func TestWholeRequestApproval(t *testing.T) {
 	}
 
 	// Phone shown another text: content hash differs, signature fails.
-	otherText := parked
-	otherText.Text = "just check uptime"
-	refused(defaultPhone.wholeDecision(t, otherText, 1, stepHash, exp), RefusedBadSignature)
+	otherMsgs := []ThreadMessage{{ThreadID: "r1", Seq: 1, Side: SideStarter, Text: "just check uptime"}}
+	refused(defaultPhone.wholeDecision(t, parked, otherMsgs, 1, stepHash, exp), RefusedBadSignature)
 
-	// Step signature upgraded to scope=request fails signature check.
+	// Step signature upgraded to scope=thread fails signature check.
 	upgraded := defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp)
-	upgraded.Scope = hemma.ScopeRequest
+	upgraded.Scope = hemma.ScopeThread
 	refused(upgraded, RefusedBadSignature)
 
-	// Whole-request signature with scope dropped (old Hemma hub) fails closed.
-	dropped := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
+	// Whole-thread signature with scope dropped fails closed.
+	dropped := defaultPhone.wholeDecision(t, parked, msgs1, 1, stepHash, exp)
 	dropped.Scope = ""
 	refused(dropped, RefusedBadSignature)
 
-	// Whole-request deny and unknown scope are refused as bad scope.
-	wholeDeny := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
+	// Whole-thread deny and unknown scope are refused as bad scope.
+	wholeDeny := defaultPhone.wholeDecision(t, parked, msgs1, 1, stepHash, exp)
 	wholeDeny.Decision = hemma.DecisionDeny
 	refused(wholeDeny, RefusedBadScope)
 
-	badScope := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
-	badScope.Scope = "everything"
+	badScope := defaultPhone.wholeDecision(t, parked, msgs1, 1, stepHash, exp)
+	badScope.Scope = "request" // retired scope
 	refused(badScope, RefusedBadScope)
 
-	refused(defaultPhone.wholeDecision(t, parked, 2, stepHash, exp), RefusedStale)
+	refused(defaultPhone.wholeDecision(t, parked, msgs1, 2, stepHash, exp), RefusedStale)
 	unknown := parked
 	unknown.ID = "nope"
-	refused(defaultPhone.wholeDecision(t, unknown, 1, stepHash, exp), RefusedUnknown)
+	refused(defaultPhone.wholeDecision(t, unknown, msgs1, 1, stepHash, exp), RefusedUnknown)
 	if r := h.req(t, "r1"); r.State != ReqParked || r.Granted() || !r.UpdatedAt.Equal(parked.UpdatedAt) {
-		t.Fatalf("a refused decision changed the request: %+v", r)
+		t.Fatalf("a refused decision changed the thread: %+v", r)
 	}
 
-	wholeD := defaultPhone.wholeDecision(t, parked, 1, stepHash, exp)
+	wholeD := defaultPhone.wholeDecision(t, parked, msgs1, 1, stepHash, exp)
 	r, err := h.svc.ApplyDecision(ctx, wholeD)
-	if err != nil || r.State != ReqApproved || r.StepHash != stepHash || !r.Granted() || r.GrantedRound != 1 {
-		t.Fatalf("whole-request approve: %+v %v", r, err)
+	if err != nil || r.State != ReqApproved || r.StepHash != stepHash || !r.Granted() || r.GrantedRound != 1 || r.GrantedScope != hemma.ScopeThread {
+		t.Fatalf("whole-thread approve: %+v %v", r, err)
 	}
-	if out := requestOut(r); !out.Granted {
+	if out := requestOut(r); !out.Granted || out.GrantedScope == nil || *out.GrantedScope != hemma.ScopeThread {
 		t.Fatalf("request JSON: %+v", out)
 	}
-	// Exact replay of the whole-request approval is idempotent; a step
-	// decision for the same round is not a replay and is refused.
+	// Exact replay of the whole-thread approval is idempotent; a step decision
+	// for the same round is not a replay and is refused.
 	if rep, err := h.svc.ApplyDecision(ctx, wholeD); err != nil || rep.State != ReqApproved || !rep.Granted() {
-		t.Fatalf("replay whole-request approve: %+v %v", rep, err)
+		t.Fatalf("replay whole-thread approve: %+v %v", rep, err)
 	}
 	refused(defaultPhone.stepDecision(t, "r1", 1, stepHash, hemma.DecisionApprove, exp), RefusedNotParked)
 
 	// The next run claims it with the grant and parks again (a classifier
 	// block, or a forged grantable park): no second grant, the step only.
-	claimed, token, err := h.svc.Claim(ctx, homelab, "r1", r.Attempt, labInst)
-	if err != nil || !claimed.Granted() {
-		t.Fatalf("claim of a granted request: %+v %v", claimed, err)
+	co, err := h.svc.Claim(ctx, homelab, "r1", r.Attempt, labInst, true)
+	if err != nil || !co.Request.Granted() || co.ApprovedStepHash != stepHash {
+		t.Fatalf("claim of a granted thread: %+v %v", co, err)
 	}
 	// A granted run may not send a request, whatever form the call took.
-	if _, err := h.svc.Send(ctx, homelab, Send{ID: "child", Kind: KindRequest, Target: "devbox", Text: "x", RunToken: token}); !errors.Is(err, ErrGrantedRequest) {
+	if _, err := h.svc.Send(ctx, homelab, Send{ID: "child", Kind: KindRequest, Target: "devbox", Text: "x", RunToken: co.RunToken}); !errors.Is(err, ErrGrantedRequest) {
 		t.Fatalf("a granted run sent a request: %v", err)
 	}
-	again, err := h.svc.Park(ctx, homelab, ParkIn{ID: "r1", Instance: labInst, Token: token, Attempt: claimed.Attempt,
+	again, err := h.svc.Park(ctx, homelab, ParkIn{ID: "r1", Instance: labInst, Token: co.RunToken, Attempt: co.Request.Attempt,
 		Tool: "Bash", Step: "rm y", Grantable: true})
-	if err != nil || !again.Granted() || WholeRequestOffered(again) {
-		t.Fatalf("second park of a granted request: %+v %v", again, err)
+	if err != nil || !again.Granted() || WholeThreadOffered(again, h.tmsgs(t, "r1")) {
+		t.Fatalf("second park of a granted thread: %+v %v", again, err)
 	}
-	refused(defaultPhone.wholeDecision(t, again, again.ApprovalCycles, sha("rm y"), exp), RefusedScope)
+	refused(defaultPhone.wholeDecision(t, again, h.tmsgs(t, "r1"), again.ApprovalCycles, sha("rm y"), exp), RefusedScope)
 	if r, err := h.decide(t, "r1", true); err != nil || r.State != ReqApproved || r.GrantedRound != 1 {
-		t.Fatalf("step approval of a granted request: %+v %v", r, err)
+		t.Fatalf("step approval of a granted thread: %+v %v", r, err)
 	}
 
 	// A park the listener did not mark grantable takes the step only.
 	h.haRequest(t, "r2")
 	p2 := h.parkGrantable(t, homelab, labInst, "r2", testStep, false)
-	refused(defaultPhone.wholeDecision(t, p2, 1, stepHash, exp), RefusedScope)
+	msgs2 := h.tmsgs(t, "r2")
+	refused(defaultPhone.wholeDecision(t, p2, msgs2, 1, stepHash, exp), RefusedScope)
 	if r, err := h.decide(t, "r2", true); err != nil || r.State != ReqApproved || r.Granted() {
 		t.Fatalf("step approval: %+v %v", r, err)
 	}
-	// A whole-request approval after the round's step approval is not a replay.
-	refused(defaultPhone.wholeDecision(t, p2, 1, stepHash, exp), RefusedNotParked)
+	refused(defaultPhone.wholeDecision(t, p2, msgs2, 1, stepHash, exp), RefusedNotParked)
 	if r := h.req(t, "r2"); r.Granted() {
 		t.Fatalf("granted after the round was decided: %+v", r)
 	}
@@ -216,31 +232,31 @@ func TestWholeRequestApproval(t *testing.T) {
 	if r, err := h.svc.ApplyDecision(ctx, defaultPhone.stepDecision(t, "r5", 1, stepHash, hemma.DecisionApprove, exp)); err != nil || r.State != ReqApproved || r.Granted() {
 		t.Fatalf("old phone v1 step approval on grantable park: %+v %v", r, err)
 	}
-	refused(defaultPhone.wholeDecision(t, p5, 1, stepHash, exp), RefusedNotParked)
+	refused(defaultPhone.wholeDecision(t, p5, h.tmsgs(t, "r5"), 1, stepHash, exp), RefusedNotParked)
 
-	// Another sender's request is never offered whole, even if its run
-	// marks the park grantable: no listener rule would lift.
+	// Another sender's thread is never offered whole, even if its run marks
+	// the park grantable: no listener rule would lift.
 	h.request(t, "r4", "homeassistant")
 	p4 := h.parkGrantable(t, haCaller, haInst, "r4", testStep, true)
-	if WholeRequestOffered(p4) {
-		t.Fatalf("homelab's request offered whole: %+v", p4)
+	if WholeThreadOffered(p4, h.tmsgs(t, "r4")) {
+		t.Fatalf("homelab's thread offered whole: %+v", p4)
 	}
-	refused(defaultPhone.wholeDecision(t, p4, 1, stepHash, exp), RefusedScope)
+	refused(defaultPhone.wholeDecision(t, p4, h.tmsgs(t, "r4"), 1, stepHash, exp), RefusedScope)
 
 	// A limit park is never grantable.
 	h.haRequest(t, "r3")
-	_, token, err = h.svc.Claim(ctx, homelab, "r3", 0, labInst)
+	co3, err := h.svc.Claim(ctx, homelab, "r3", 0, labInst, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.Park(ctx, homelab, ParkIn{ID: "r3", Instance: labInst, Token: token, Attempt: 1, Kind: ParkLimit, Grantable: true}); err == nil {
+	if _, err := h.svc.Park(ctx, homelab, ParkIn{ID: "r3", Instance: labInst, Token: co3.RunToken, Attempt: 1, Kind: ParkLimit, Grantable: true}); err == nil {
 		t.Fatal("a grantable limit park was taken")
 	}
 }
 
-// An approver change clears the grant of every request that has not ended;
-// an ended one keeps it as history. Its parked rounds stay grantable for
-// the new phone.
+// An approver change clears the grant of every open thread (including idle);
+// a closed thread keeps it as history. Parked rounds stay grantable for the
+// new phone.
 func TestApproverChangeClearsGrants(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -250,54 +266,65 @@ func TestApproverChangeClearsGrants(t *testing.T) {
 		t.Helper()
 		h.haRequest(t, id)
 		p := h.parkGrantable(t, homelab, labInst, id, testStep, true)
-		r, err := h.svc.ApplyDecision(ctx, defaultPhone.wholeDecision(t, p, 1, stepHash, clk.now().Add(time.Minute)))
+		r, err := h.svc.ApplyDecision(ctx, defaultPhone.wholeDecision(t, p, h.tmsgs(t, id), 1, stepHash, clk.now().Add(time.Minute)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return r
 	}
 	openReq := grant("open")
-	ended := grant("ended")
-	claimed, _, err := h.svc.Claim(ctx, homelab, "ended", ended.Attempt, labInst)
+	idleReq := grant("idle")
+	coIdle, err := h.svc.Claim(ctx, homelab, "idle", idleReq.Attempt, labInst, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, discarded, err := h.svc.PostResult(ctx, homelab, ResultIn{ID: "ended", Instance: labInst, Attempt: claimed.Attempt, State: ReqDone}); err != nil || discarded {
-		t.Fatalf("finish ended: discarded=%v err=%v", discarded, err)
+	if _, discarded, err := h.svc.PostResult(ctx, homelab, ResultIn{ID: "idle", Instance: labInst, Attempt: coIdle.Request.Attempt, Outcome: TurnDone}); err != nil || discarded {
+		t.Fatalf("finish idle turn: discarded=%v err=%v", discarded, err)
+	}
+	ended := grant("ended")
+	coEnd, err := h.svc.Claim(ctx, homelab, "ended", ended.Attempt, labInst, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, discarded, err := h.svc.PostResult(ctx, homelab, ResultIn{ID: "ended", Instance: labInst, Attempt: coEnd.Request.Attempt, Outcome: TurnDone}); err != nil || discarded {
+		t.Fatalf("finish ended turn: discarded=%v err=%v", discarded, err)
+	}
+	if _, err := h.svc.Close(ctx, haSender, "ended"); err != nil {
+		t.Fatal(err)
 	}
 	h.haRequest(t, "parked")
 	h.parkGrantable(t, homelab, labInst, "parked", testStep, true)
 
 	otherPhone.enrol(t, h, "iPhone")
-	if r := h.req(t, "open"); r.Granted() {
-		t.Fatalf("open request kept its grant: %+v", r)
+	if r := h.req(t, "open"); r.Granted() || r.GrantedScope != "" {
+		t.Fatalf("open thread kept its grant: %+v", r)
+	}
+	if r := h.req(t, "idle"); r.Granted() || r.GrantedScope != "" {
+		t.Fatalf("idle thread kept its grant: %+v", r)
 	}
 	if r := h.req(t, "ended"); !r.Granted() {
-		t.Fatalf("ended request lost its grant: %+v", r)
+		t.Fatalf("closed thread lost its grant: %+v", r)
 	}
-	if r := h.req(t, "parked"); r.ApprovalCycles != 2 || !WholeRequestOffered(r) {
-		t.Fatalf("parked request after the new phone: %+v", r)
+	if r := h.req(t, "parked"); r.ApprovalCycles != 2 || !WholeThreadOffered(r, h.tmsgs(t, "parked")) {
+		t.Fatalf("parked thread after the new phone: %+v", r)
 	}
-	grantAgain := defaultPhone.wholeDecision(t, openReq, 1, stepHash, clk.now().Add(time.Minute))
+	grantAgain := defaultPhone.wholeDecision(t, openReq, h.tmsgs(t, "open"), 1, stepHash, clk.now().Add(time.Minute))
 	if _, err := h.svc.ApplyDecision(ctx, grantAgain); err == nil {
-		t.Fatal("an old decision granted the request again")
+		t.Fatal("an old decision granted the thread again")
 	}
-	if r := h.req(t, "open"); r.Granted() {
-		t.Fatalf("open request was granted again: %+v", r)
-	}
-	// Even if the original phone key is re-enrolled, replaying the round-1
-	// whole-request decision is read-only and never restores the cleared grant.
+	// Re-enrolling the original phone and replaying round 1 is read-only and
+	// never restores the cleared grant.
 	defaultPhone.enrol(t, h, "Original iPhone")
 	if rep, err := h.svc.ApplyDecision(ctx, grantAgain); err != nil || rep.Granted() {
 		t.Fatalf("replay after re-enrol: %+v %v", rep, err)
 	}
 	if r := h.req(t, "open"); r.Granted() {
-		t.Fatalf("open request had its grant restored by replay: %+v", r)
+		t.Fatalf("open thread had its grant restored by replay: %+v", r)
 	}
 }
 
 // --require-approval records immutably on the hub row, gives a trusted sender
-// the same whole-request offer and grant bounds as UntrustedSender, and fails
+// the same whole-thread offer and grant bounds as UntrustedSender, and fails
 // clearly instead of running silently when the target listener does not
 // advertise support.
 func TestRequireApprovalHubAndOldListener(t *testing.T) {
@@ -307,13 +334,10 @@ func TestRequireApprovalHubAndOldListener(t *testing.T) {
 	devbox := caller("devbox", allKinds)
 	h.hello(t, homelab, labInst)
 
-	// Status messages reject require_approval.
 	if _, err := h.svc.Send(ctx, devbox, Send{ID: "st-ra", Kind: KindStatus, Target: "homelab", Phase: "info", RequireApproval: true}); err == nil {
 		t.Fatal("status with RequireApproval accepted")
 	}
 
-	// Trusted sender with RequireApproval: stored on row, retry without flag
-	// cannot loosen it, park offers whole-request approval, grant applies.
 	if res, err := h.svc.Send(ctx, devbox, Send{ID: "ra1", Kind: KindRequest, Target: "homelab", Text: "run uptime then df -h /", RequireApproval: true}); err != nil || res.State != OutcomeStored {
 		t.Fatalf("send require_approval: %+v %v", res, err)
 	}
@@ -324,49 +348,45 @@ func TestRequireApprovalHubAndOldListener(t *testing.T) {
 		t.Fatalf("RequireApproval lost or omitted on wire: %+v", r)
 	}
 	parked := h.parkGrantable(t, homelab, labInst, "ra1", testStep, true)
-	if !WholeRequestOffered(parked) {
+	if !WholeThreadOffered(parked, h.tmsgs(t, "ra1")) {
 		t.Fatalf("require_approval park not offered whole: %+v", parked)
 	}
-	approved, err := h.svc.ApplyDecision(ctx, defaultPhone.wholeDecision(t, parked, 1, stepHash, clk.now().Add(time.Minute)))
+	approved, err := h.svc.ApplyDecision(ctx, defaultPhone.wholeDecision(t, parked, h.tmsgs(t, "ra1"), 1, stepHash, clk.now().Add(time.Minute)))
 	if err != nil || approved.State != ReqApproved || !approved.Granted() {
-		t.Fatalf("whole-request approve on require_approval: %+v %v", approved, err)
+		t.Fatalf("whole-thread approve on require_approval: %+v %v", approved, err)
 	}
-	_, token, err := h.svc.Claim(ctx, homelab, "ra1", approved.Attempt, labInst)
+	co, err := h.svc.Claim(ctx, homelab, "ra1", approved.Attempt, labInst, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.Send(ctx, homelab, Send{ID: "ra-child", Kind: KindRequest, Target: "devbox", Text: "x", RunToken: token}); !errors.Is(err, ErrGrantedRequest) {
+	if _, err := h.svc.Send(ctx, homelab, Send{ID: "ra-child", Kind: KindRequest, Target: "devbox", Text: "x", RunToken: co.RunToken}); !errors.Is(err, ErrGrantedRequest) {
 		t.Fatalf("granted require_approval run sent a child request: %v", err)
 	}
 
 	// Old listener (hello without supports_require_approval):
-	// 1. Queued while target is offline, then old listener connects -> fails clearly.
 	if res, err := h.svc.Send(ctx, devbox, Send{ID: "ra-queued", Kind: KindRequest, Target: "homeassistant", Text: "uptime", RequireApproval: true}); err != nil || res.State != OutcomeStored {
 		t.Fatalf("send queued require_approval: %+v %v", res, err)
 	}
 	if r := h.req(t, "ra-queued"); r.State != ReqWaiting {
 		t.Fatalf("offline target should stay waiting, got %+v", r)
 	}
-	// Normal HA request without RequireApproval stays claimable by an old listener.
 	h.request(t, "normal-old", "homeassistant")
 	if _, err := h.svc.Hello(ctx, haCaller, HelloIn{Instance: haInst, StartedAt: t0}); err != nil {
 		t.Fatal(err)
 	}
-	if r := h.req(t, "ra-queued"); r.State != ReqFailed || r.Reason != FailGateUnverified || !strings.Contains(r.Summary, "--require-approval") {
+	if r := h.req(t, "ra-queued"); r.State != ReqIdle || r.LastTurnOutcome != TurnFailed || r.Reason != FailGateUnverified || !strings.Contains(r.Summary, "--require-approval") {
 		t.Fatalf("queued require_approval on old listener: %+v", r)
 	}
 	if r := h.req(t, "normal-old"); r.State != ReqWaiting {
 		t.Fatalf("normal request failed on old listener: %+v", r)
 	}
-	// 2. Sent while old listener is already connected -> fails immediately.
 	if _, err := h.svc.Send(ctx, devbox, Send{ID: "ra-live-old", Kind: KindRequest, Target: "homeassistant", Text: "uptime", RequireApproval: true}); err != nil {
 		t.Fatal(err)
 	}
-	if r := h.req(t, "ra-live-old"); r.State != ReqFailed || r.Reason != FailGateUnverified || !strings.Contains(r.Summary, "--require-approval") {
+	if r := h.req(t, "ra-live-old"); r.State != ReqIdle || r.LastTurnOutcome != TurnFailed || r.Reason != FailGateUnverified || !strings.Contains(r.Summary, "--require-approval") {
 		t.Fatalf("live require_approval on old listener: %+v", r)
 	}
-	// 3. Defense in depth: an approved require_approval request cannot be claimed
-	// after the target downgrades to an old listener.
+	// Defense in depth: approved require_approval cannot be claimed after downgrade.
 	h.hello(t, haCaller, "ha-new")
 	if _, err := h.svc.Send(ctx, devbox, Send{ID: "ra-down", Kind: KindRequest, Target: "homeassistant", Text: "uptime", RequireApproval: true}); err != nil {
 		t.Fatal(err)
@@ -378,11 +398,9 @@ func TestRequireApprovalHubAndOldListener(t *testing.T) {
 	if _, err := h.svc.Hello(ctx, haCaller, HelloIn{Instance: "ha-old-2", StartedAt: t0.Add(time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.svc.Claim(ctx, haCaller, "ra-down", 1, "ha-old-2"); !errors.Is(err, ErrNotClaimable) {
+	if _, err := h.svc.Claim(ctx, haCaller, "ra-down", 1, "ha-old-2", false); !errors.Is(err, ErrNotClaimable) {
 		t.Fatalf("old listener claimed approved require_approval request: %v", err)
 	}
-	// 4. An old listener's stream skips approved require_approval requests
-	// during replay while still receiving normal requests.
 	sub, err := h.svc.Subscribe(ctx, haCaller, "ha-old-2", 0)
 	if err != nil {
 		t.Fatal(err)

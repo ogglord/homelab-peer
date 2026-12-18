@@ -39,6 +39,8 @@ type hostStreams struct {
 	version string
 	// description is the short line the current instance's hello reported.
 	description string
+	// dataAddr is the optional tailnet IPv4 reported by the HA add-on's tailscaled.
+	dataAddr string
 }
 
 type sub struct {
@@ -64,7 +66,7 @@ func newBroker(now func() time.Time) *broker {
 // already is, closing every stream of another instance, and records whether
 // it reported its gate unverified. It returns false when the instance is
 // older than the current one.
-func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description string) bool {
+func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnverified, supportsRequireApproval bool, version, description, dataAddr string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.hosts[host]
@@ -76,7 +78,7 @@ func (b *broker) setInstance(host, instance string, startedAt time.Time, gateUnv
 	}
 	h.instance, h.startedAt, h.contact = instance, startedAt, b.now()
 	h.gateUnverified, h.supportsRequireApproval = gateUnverified, supportsRequireApproval
-	h.version, h.description = version, description
+	h.version, h.description, h.dataAddr = version, description, dataAddr
 	for s := range h.subs {
 		if s.instance != instance {
 			b.closeLocked(h, s, ErrSuperseded)
@@ -165,24 +167,24 @@ func (b *broker) supportsRequireApproval(host, instance string) bool {
 }
 
 // hostInfo is what host's current listener instance reported in its hello:
-// the gate state and its build commit.
-func (b *broker) hostInfo(host string) (gateUnverified bool, version string) {
+// the gate state, build commit, and optional data address.
+func (b *broker) hostInfo(host string) (gateUnverified bool, version, dataAddr string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if h := b.hosts[host]; h != nil {
-		return h.gateUnverified, h.version
+		return h.gateUnverified, h.version, h.dataAddr
 	}
-	return false, ""
+	return false, "", ""
 }
 
 // hostSnapshot is the live in-memory state of host's listener.
-func (b *broker) hostSnapshot(host string) (up bool, contact time.Time, gateUnverified bool, version, description string) {
+func (b *broker) hostSnapshot(host string) (up bool, contact time.Time, gateUnverified bool, version, description, dataAddr string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if h := b.hosts[host]; h != nil {
-		return len(h.subs) > 0, h.contact, h.gateUnverified, h.version, h.description
+		return len(h.subs) > 0, h.contact, h.gateUnverified, h.version, h.description, h.dataAddr
 	}
-	return false, time.Time{}, false, "", ""
+	return false, time.Time{}, false, "", "", ""
 }
 
 func (b *broker) connected(host string) bool {

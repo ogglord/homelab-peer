@@ -102,6 +102,7 @@ func Handler(svc *peer.Service, enrol http.Handler, o Options) (http.Handler, er
 	page.HandleFunc("POST /approver/code", s.sameOrigin(s.signedIn(s.mint)))
 	page.HandleFunc("GET /approver/remove", s.signedIn(s.confirmRemove))
 	page.HandleFunc("POST /approver/remove", s.sameOrigin(s.signedIn(s.remove)))
+	page.HandleFunc("POST /threads/{id}/cancel", s.sameOrigin(s.signedIn(s.cancelThread)))
 	page.Handle("/", httpx.NotFoundHandler)
 	mux.Handle("/", httpx.Middleware(s.log)(page))
 	return mux, nil
@@ -260,10 +261,16 @@ type codeView struct {
 	Baseline  string // the enrolled key id when it was minted
 }
 
+type threadView struct {
+	peer.Request
+	Open bool
+}
+
 type pageData struct {
 	Operator Identity
 	Hub      peer.HubJSON
 	Parked   []peer.Request
+	Threads  []threadView
 	Approver *peer.Approver
 	Code     *codeView
 	Messages []peer.Message
@@ -285,6 +292,15 @@ func (s *server) gather(ctx context.Context, id Identity) pageData {
 	note("the hub's state", err)
 	d.Parked, err = s.svc.Requests(ctx, peer.ReqParked, recent)
 	note("pending approvals", err)
+	threads, err := s.svc.Requests(ctx, "", recent)
+	note("threads", err)
+	for _, t := range threads {
+		if msgs, merr := s.svc.ThreadMessagesForPage(ctx, t.ID); merr == nil {
+			t.Messages = msgs
+			t.MessageCount = len(msgs)
+		}
+		d.Threads = append(d.Threads, threadView{Request: t, Open: !t.State.Terminal()})
+	}
 	a, ok, err := s.svc.Approver(ctx)
 	note("the approver phone", err)
 	if ok {
@@ -338,6 +354,16 @@ func (s *server) remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("approver phone removed from the page", "sub", operator(r).Subject)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *server) cancelThread(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.svc.CancelByOwner(r.Context(), id); err != nil && !errors.Is(err, peer.ErrAlreadyTerminal) && !errors.Is(err, peer.ErrUnknownRequest) {
+		s.fail(w, err)
+		return
+	}
+	s.log.Info("thread cancelled from the page", "thread_id", id, "sub", operator(r).Subject)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 

@@ -154,31 +154,48 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				},
 			},
 			{
+				Name:      "reply",
+				Usage:     "Send a follow-up message in an open thread; the text from the arguments, or stdin with -",
+				ArgsUsage: "<id> <text...|->",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "wait", Usage: "wait for the target's next message, as `peer wait`"},
+					&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "with --wait, how long to wait"},
+					&cli.BoolFlag{Name: "return-on-park", Usage: "with --wait, exit 2 as soon as the thread parks for approval"},
+				},
+				Action: e.reply,
+			},
+			{
 				Name:        "wait",
-				Usage:       "Wait for a request to end and stream state changes and progress notes",
+				Usage:       "Wait for a thread's next target message (or close) and stream state changes and progress notes",
 				ArgsUsage:   "<id>",
-				Description: "Exits 0 when the request is done, 2 when it parks with --return-on-park, 1 when it failed, was denied or expired, or is still open at the timeout.",
+				Description: "Exits 0 when the turn is done, 2 when it parks with --return-on-park, 1 when the turn failed, was denied or expired, or is still running at the timeout.",
 				Flags: []cli.Flag{
 					&cli.DurationFlag{Name: "timeout", Value: defaultWaitTimeout, Usage: "how long to wait"},
-					&cli.BoolFlag{Name: "return-on-park", Usage: "exit 2 as soon as the request parks for approval"},
+					&cli.BoolFlag{Name: "return-on-park", Usage: "exit 2 as soon as the thread parks for approval"},
 				},
 				Action: e.wait,
 			},
 			{
 				Name:      "status",
-				Usage:     "Show a request's recorded status (attempts, approval rounds, blocked step, expiry, reason, summary)",
+				Usage:     "Show a thread's recorded status (turn, attempts, approval rounds, blocked step, expiry, reason, summary)",
 				ArgsUsage: "<id>",
 				Action:    e.status,
 			},
 			{
 				Name:      "show",
-				Usage:     "Show a request's full prompt, result and timeline",
+				Usage:     "Show a thread's messages, receipts, grant and timeline (marks target messages read)",
 				ArgsUsage: "<id>",
 				Action:    e.show,
 			},
 			{
+				Name:      "close",
+				Usage:     "Close an open thread sent by this host (stops any running turn and frees the target's worktree)",
+				ArgsUsage: "<id>",
+				Action:    e.closeThread,
+			},
+			{
 				Name:      "cancel",
-				Usage:     "Cancel a pending, running or parked request sent by this host",
+				Usage:     "Cancel an open thread sent by this host",
 				ArgsUsage: "<id>",
 				Action:    e.cancel,
 			},
@@ -234,6 +251,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					&cli.StringFlag{Name: "policy-file", Usage: `auto-mode policy, JSON {"environment":[...],"allow":[...],"hard_deny":[...]} (default: Claude Code's defaults plus the approver rule)`},
 					&cli.StringFlag{Name: "model", Usage: "model for runs (default: claude's)"},
 					&cli.StringFlag{Name: "description", Usage: "short line describing what this host is for (shown in `peer hosts`)"},
+					&cli.StringFlag{Name: "data-addr-socket", Usage: "tailscaled unix socket to read this host's data address from (Home Assistant add-on)"},
 					&cli.StringFlag{Name: "restart-on-upgrade", Usage: "installed peer binary to watch, e.g. /run/current-system/sw/bin/peer; exit 0 to be restarted once it is a newer one and no run is in progress"},
 					&cli.StringFlag{Name: "peer", Hidden: true, Usage: "peer binary the run hook calls (default: this executable)"},
 				},
@@ -404,9 +422,54 @@ func (e env) sendRequest(c *cli.Context) error {
 	return e.waitFor(c, cl, id, c.Duration("timeout"), c.Bool("return-on-park"))
 }
 
+func (e env) reply(c *cli.Context) error {
+	args := c.Args().Slice()
+	if len(args) < 2 {
+		return errors.New("usage: peer reply <id> <text...|->")
+	}
+	id := args[0]
+	text, fromStdin, err := e.textFromArgs(args[1:])
+	if err != nil {
+		return err
+	}
+	if c.Bool("wait") && !fromStdin {
+		if fields := strings.Fields(text); len(fields) > 0 {
+			if d, err := time.ParseDuration(fields[0]); err == nil && d > 0 {
+				return fmt.Errorf("--wait takes no value (use --timeout %s); refusing reply starting with duration %q (pass the text on stdin with - if intentional)", fields[0], fields[0])
+			}
+		}
+	}
+	if hasEmptyBacktickPair(text) {
+		fmt.Fprintln(e.err, "warning: reply text contains empty backticks (``); if your shell expanded a command, pass the text on stdin with - <<'EOF'")
+	}
+	cl, err := hubClient(c)
+	if err != nil {
+		return err
+	}
+	res, err := cl.Reply(c.Context, id, text)
+	if err != nil {
+		return fmt.Errorf("replying to thread %s: %w", id, err)
+	}
+	if !c.Bool("wait") {
+		if jsonFlag(c) {
+			writeJSON(e.out, map[string]any{"success": true, "request": res.Request, "message": res.Message})
+		} else {
+			fmt.Fprintf(e.out, "thread %s message #%d stored (%s)\n", res.Request.ID, res.Message.Seq, res.Request.State)
+		}
+		return nil
+	}
+	if !jsonFlag(c) {
+		fmt.Fprintf(e.out, "thread %s message #%d stored; waiting\n", res.Request.ID, res.Message.Seq)
+	}
+	return e.waitFor(c, cl, id, c.Duration("timeout"), c.Bool("return-on-park"))
+}
+
 // requestText is the request's text: the arguments, or stdin for a lone -.
 func (e env) requestText(c *cli.Context) (text string, fromStdin bool, err error) {
-	args := c.Args().Slice()
+	return e.textFromArgs(c.Args().Slice())
+}
+
+func (e env) textFromArgs(args []string) (text string, fromStdin bool, err error) {
 	if len(args) == 1 && args[0] == "-" {
 		fromStdin = true
 		raw, err := io.ReadAll(io.LimitReader(e.in, maxRequestText+1))
@@ -520,7 +583,7 @@ func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout t
 	handleState := func(r peerclient.Request) error {
 		lastReq = r
 		haveReq = true
-		if r.Terminal() {
+		if r.TurnEnded() {
 			return errStopWatch
 		}
 		if returnOnPark && r.State == peerclient.StateParked {
@@ -568,10 +631,10 @@ func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout t
 		err := cl.WatchRequest(wctx, id, lastSeq, true, 0, handleState, handleMsg)
 		cancel()
 		if errors.Is(err, errStopWatch) || err == nil {
-			if haveReq && (lastReq.Terminal() || (returnOnPark && lastReq.State == peerclient.StateParked)) {
+			if haveReq && (lastReq.TurnEnded() || (returnOnPark && lastReq.State == peerclient.StateParked)) {
 				break
 			}
-			// Stream closed cleanly before terminal (e.g. hub restart); brief
+			// Stream closed cleanly before turn ended (e.g. hub restart); brief
 			// pause before reconnecting from lastSeq.
 			if c.Context.Err() != nil {
 				return c.Context.Err()
@@ -623,22 +686,37 @@ func (e env) waitFor(c *cli.Context, cl *peerclient.Client, id string, timeout t
 		return exitStatus(exitParked)
 	}
 
-	ok := lastReq.State == peerclient.StateDone
+	outcome := derefStr(lastReq.LastTurnOutcome)
+	ok := (lastReq.State == peerclient.StateIdle || (lastReq.State == peerclient.StateClosed && derefStr(lastReq.ClosedReason) == "child_done")) && outcome == peerclient.StateDone
 	if asJSON {
 		writeJSON(e.out, map[string]any{"success": ok, "terminal": lastReq.Terminal(), "request": lastReq})
 	} else {
-		line := fmt.Sprintf("request %s %s", lastReq.ID, lastReq.State)
+		status := lastReq.State
+		if lastReq.State == peerclient.StateIdle && outcome != "" {
+			status = outcome
+		}
+		line := fmt.Sprintf("request %s %s", lastReq.ID, status)
 		if lastReq.Reason != nil {
 			line += ": " + *lastReq.Reason
 		}
-		if !lastReq.Terminal() {
+		if !lastReq.TurnEnded() {
 			line += fmt.Sprintf(" (still open after %s)", timeout)
 		}
 		if lastReq.State == peerclient.StateParked && lastReq.Step != nil && !printedParked {
 			line += "\nblocked on: " + *lastReq.Step
 		}
-		if lastReq.Summary != nil && *lastReq.Summary != "" {
-			line += "\n" + *lastReq.Summary
+		// Prefer the latest target thread message text when available.
+		body := derefStr(lastReq.Summary)
+		if body == "" {
+			for i := len(lastReq.Messages) - 1; i >= 0; i-- {
+				if lastReq.Messages[i].Side == "target" {
+					body = lastReq.Messages[i].Text
+					break
+				}
+			}
+		}
+		if body != "" {
+			line += "\n" + body
 		}
 		fmt.Fprintln(e.out, line)
 	}
@@ -674,8 +752,22 @@ func (e env) status(c *cli.Context) error {
 		fmt.Fprintf(e.out, "  require approval: true\n")
 	}
 	fmt.Fprintf(e.out, "  state:           %s\n", r.State)
+	if r.LastTurnOutcome != nil && *r.LastTurnOutcome != "" {
+		fmt.Fprintf(e.out, "  last turn:       %s\n", *r.LastTurnOutcome)
+	}
+	fmt.Fprintf(e.out, "  turn:            %d\n", r.Turn)
 	fmt.Fprintf(e.out, "  attempts:        %d\n", r.Attempt)
 	fmt.Fprintf(e.out, "  approval rounds: %d\n", r.ApprovalCycles)
+	if r.Granted {
+		fmt.Fprintf(e.out, "  granted:         true (%s)\n", derefStr(r.GrantedScope))
+	}
+	if r.ClosedReason != nil && *r.ClosedReason != "" {
+		fmt.Fprintf(e.out, "  closed reason:   %s\n", *r.ClosedReason)
+	}
+	if r.ClosesAt != nil {
+		rem := time.Until(*r.ClosesAt).Truncate(time.Second)
+		fmt.Fprintf(e.out, "  closes:          %s (in %s)\n", r.ClosesAt.Local().Format(time.DateTime), rem)
+	}
 	if r.Step != nil && *r.Step != "" {
 		stepLine := *r.Step
 		if r.Tool != nil && *r.Tool != "" && !strings.HasPrefix(stepLine, *r.Tool) {
@@ -728,24 +820,58 @@ func (e env) show(c *cli.Context) error {
 	}
 	r := d.Request
 	fmt.Fprintf(e.out, "request %s (%s -> %s) [%s]\n", r.ID, r.Sender, r.Target, r.State)
-	fmt.Fprintf(e.out, "attempts: %d  approval rounds: %d", r.Attempt, r.ApprovalCycles)
+	fmt.Fprintf(e.out, "turn: %d  attempts: %d  approval rounds: %d", r.Turn, r.Attempt, r.ApprovalCycles)
+	if r.Granted {
+		fmt.Fprintf(e.out, "  granted: %s", derefStr(r.GrantedScope))
+	}
 	if r.Reason != nil && *r.Reason != "" {
 		fmt.Fprintf(e.out, "  reason: %s", *r.Reason)
-	} else if r.State == peerclient.StateExpired || r.State == peerclient.StateFailed {
+	} else if r.State == peerclient.StateExpired || derefStr(r.LastTurnOutcome) == peerclient.StateFailed {
 		fmt.Fprintf(e.out, "  reason: unknown (not recorded)")
+	}
+	if r.ClosedReason != nil && *r.ClosedReason != "" {
+		fmt.Fprintf(e.out, "  closed: %s", *r.ClosedReason)
 	}
 	fmt.Fprintln(e.out)
 	if r.ExpiresAt != nil {
-		fmt.Fprintf(e.out, "expires: %s\n", r.ExpiresAt.Local().Format(time.DateTime))
+		fmt.Fprintf(e.out, "turn expires: %s\n", r.ExpiresAt.Local().Format(time.DateTime))
 	}
-	fmt.Fprintf(e.out, "\nPrompt:\n%s\n", r.Text)
+	if r.ClosesAt != nil {
+		fmt.Fprintf(e.out, "thread closes: %s\n", r.ClosesAt.Local().Format(time.DateTime))
+	}
+	if len(r.Messages) > 0 {
+		fmt.Fprintln(e.out, "\nMessages:")
+		for _, tm := range r.Messages {
+			receipt := "sent"
+			if tm.ReadAt != nil {
+				receipt = "read"
+			} else if tm.DeliveredAt != nil {
+				receipt = "delivered"
+			}
+			who := r.Sender
+			if tm.Side == "target" {
+				who = r.Target
+			}
+			extra := ""
+			if tm.TurnOutcome != nil && *tm.TurnOutcome != "" {
+				extra = " (" + *tm.TurnOutcome
+				if tm.TurnReason != nil && *tm.TurnReason != "" {
+					extra += ": " + *tm.TurnReason
+				}
+				extra += ")"
+			}
+			fmt.Fprintf(e.out, "  #%d %s %s [%s]%s\n%s\n", tm.Seq, tm.CreatedAt.Local().Format(time.DateTime), who, receipt, extra, tm.Text)
+		}
+	} else {
+		fmt.Fprintf(e.out, "\nPrompt:\n%s\n", r.Text)
+	}
 	if r.Step != nil && *r.Step != "" {
 		fmt.Fprintf(e.out, "\nLast blocked step:\n%s\n", *r.Step)
 		if r.ParkReason != nil && *r.ParkReason != "" {
 			fmt.Fprintf(e.out, "Park reason: %s\n", *r.ParkReason)
 		}
 	}
-	if r.Summary != nil && *r.Summary != "" {
+	if r.Summary != nil && *r.Summary != "" && len(r.Messages) == 0 {
 		fmt.Fprintf(e.out, "\nResult:\n%s\n", *r.Summary)
 	}
 	fmt.Fprintln(e.out, "\nTimeline:")
@@ -769,6 +895,26 @@ func (e env) show(c *cli.Context) error {
 	if !r.UpdatedAt.Equal(r.CreatedAt) {
 		fmt.Fprintf(e.out, "  %s  state=%s\n", r.UpdatedAt.Local().Format(time.DateTime), r.State)
 	}
+	return nil
+}
+
+func (e env) closeThread(c *cli.Context) error {
+	if c.NArg() != 1 {
+		return errors.New("usage: peer close <id>")
+	}
+	cl, err := hubClient(c)
+	if err != nil {
+		return err
+	}
+	r, err := cl.Close(c.Context, c.Args().First())
+	if err != nil {
+		return err
+	}
+	if jsonFlag(c) {
+		writeJSON(e.out, map[string]any{"success": true, "request": r})
+		return nil
+	}
+	fmt.Fprintf(e.out, "thread %s %s\n", r.ID, r.State)
 	return nil
 }
 
@@ -834,8 +980,12 @@ func (e env) hosts(c *cli.Context) error {
 			}
 			seen = ago.String() + " ago"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\tgate=%s\tver=%s\tseen=%s\t%s\n",
-			h.Name, up, busy, h.Gate, ver, seen, h.Description)
+		data := ""
+		if h.DataAddr != "" {
+			data = "data=" + h.DataAddr
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\tgate=%s\tver=%s\tseen=%s\t%s\t%s\n",
+			h.Name, up, busy, h.Gate, ver, seen, data, h.Description)
 	}
 	_ = tw.Flush()
 	return nil
@@ -934,6 +1084,8 @@ func (e env) list(c *cli.Context) error {
 			ID, Sender, Target, State, Text string
 			CreatedAt                       time.Time `json:"created_at"`
 			Reason, Summary                 *string
+			LastTurnOutcome                 *string `json:"last_turn_outcome"`
+			MessageCount                    int     `json:"message_count"`
 		}
 		_ = json.Unmarshal(raw, &r)
 		snippet := r.Text
@@ -942,8 +1094,16 @@ func (e env) list(c *cli.Context) error {
 		} else if r.Reason != nil && *r.Reason != "" {
 			snippet = *r.Reason
 		}
-		fmt.Fprintf(e.out, "%s %s %s->%s [%s] %s\n",
-			r.CreatedAt.Local().Format(time.DateTime), r.ID, r.Sender, r.Target, r.State, peerclient.OneLine(snippet, 80))
+		st := r.State
+		if r.State == peerclient.StateIdle && r.LastTurnOutcome != nil && *r.LastTurnOutcome != "" {
+			st = "idle/" + *r.LastTurnOutcome
+		}
+		msgs := ""
+		if r.MessageCount > 0 {
+			msgs = fmt.Sprintf(" (%d msg)", r.MessageCount)
+		}
+		fmt.Fprintf(e.out, "%s %s %s->%s [%s]%s %s\n",
+			r.CreatedAt.Local().Format(time.DateTime), r.ID, r.Sender, r.Target, st, msgs, peerclient.OneLine(snippet, 80))
 	}
 	return nil
 }
@@ -1000,9 +1160,10 @@ func (e env) listen(c *cli.Context) error {
 		OnHello: func(id peerclient.Identity) {
 			log.Info("hello", "host", id.Host, "node", id.Node, "kinds", strings.Join(id.Kinds, ","))
 		},
-		UpgradeWatch: c.String("restart-on-upgrade"),
-		Version:      version,
-		Description:  c.String("description"),
+		UpgradeWatch:   c.String("restart-on-upgrade"),
+		Version:        version,
+		Description:    c.String("description"),
+		DataAddrSocket: c.String("data-addr-socket"),
 	}
 	if c.String("claude") != "" {
 		if l.Runs, err = runsConfig(c, log); err != nil {

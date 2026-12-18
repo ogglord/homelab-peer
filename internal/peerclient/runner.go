@@ -82,6 +82,7 @@ type runner struct {
 	current   RequestFrame  // frame claimed or running; zero ID when idle
 	cancel    context.CancelFunc
 	cancelled bool
+	terminal  bool          // current run's thread ended (close/cancel/expire): remove worktree/session
 	ended     chan struct{} // signalled when a run (or refused claim) ends
 	stopping  bool          // nothing more is claimed: the listener restarts
 }
@@ -128,10 +129,12 @@ func (r *runner) push(f RequestFrame) {
 	}
 }
 
-// newerFrame reports whether f moved its request on from was: a later
+// newerFrame reports whether f moved its thread on from was: a later turn,
 // attempt or approval cycle, or an approval of the same attempt.
 func newerFrame(f, was RequestFrame) bool {
 	switch {
+	case f.Turn != was.Turn:
+		return f.Turn > was.Turn
 	case f.Attempt != was.Attempt:
 		return f.Attempt > was.Attempt
 	case f.ApprovalCycles != was.ApprovalCycles:
@@ -161,21 +164,55 @@ func (r *runner) unverified() bool {
 	return r.gate == gateUnverified
 }
 
-// cancelRuns stops the current run when the hub no longer holds it, and
-// drops the outbox reports for requests it no longer holds (it would refuse
-// them).
+// cancelRuns stops runs the hub no longer holds (from Hello's lease check)
+// and drops their outbox reports. Open threads (e.g. an idle thread whose
+// late PostResult was still in the outbox) keep their worktree and session
+// until either closeThreads (SSE cancel) or sweep confirms they are terminal.
 func (r *runner) cancelRuns(ids []string) {
+	r.stopRuns(ids, false)
+}
+
+// closeThreads handles terminal thread notifications (SSE cancel on close,
+// cancel, or expire): stops any running turn, drops outbox reports, and
+// removes the local worktree and Claude session.
+func (r *runner) closeThreads(ids []string) {
+	r.stopRuns(ids, true)
+}
+
+func (r *runner) stopRuns(ids []string, terminal bool) {
 	if len(ids) == 0 {
 		return
 	}
 	r.cfg.Outbox.Drop(ids)
+	var cleanup []string
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.queue = slices.DeleteFunc(r.queue, func(f RequestFrame) bool { return slices.Contains(ids, f.ID) })
-	if r.current.ID != "" && slices.Contains(ids, r.current.ID) {
-		r.log.Warn("the hub no longer holds this run; cancelling it", "request", r.current.ID)
+	runningID := r.current.ID
+	if runningID != "" && slices.Contains(ids, runningID) {
+		r.log.Warn("the hub no longer holds this run; cancelling it", "request", runningID)
 		r.cancelled = true
+		if terminal {
+			r.terminal = true
+		}
 		r.cancel()
+	}
+	if terminal {
+		for _, id := range ids {
+			if id != "" && id != runningID {
+				cleanup = append(cleanup, id)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if r.cfg.RunsDir != "" && len(cleanup) > 0 {
+		cctx, cancel := context.WithTimeout(context.Background(), resultPostTimeout)
+		defer cancel()
+		for _, id := range cleanup {
+			entry := filepath.Join(r.cfg.RunsDir, runDirName(id))
+			if _, err := os.Stat(entry); err == nil {
+				r.finish(cctx, id, "")
+			}
+		}
 	}
 }
 
@@ -414,7 +451,7 @@ func (r *runner) next(ctx context.Context) (RequestFrame, context.Context, bool)
 	f := r.queue[0]
 	r.queue = r.queue[1:]
 	runCtx, cancel := context.WithCancel(ctx)
-	r.current, r.cancel, r.cancelled = f, cancel, false
+	r.current, r.cancel, r.cancelled, r.terminal = f, cancel, false, false
 	return f, runCtx, true
 }
 
@@ -422,7 +459,7 @@ func (r *runner) done() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cancel()
-	r.current, r.cancel, r.cancelled = RequestFrame{}, nil, false
+	r.current, r.cancel, r.cancelled, r.terminal = RequestFrame{}, nil, false, false
 	select {
 	case r.ended <- struct{}{}:
 	default:
@@ -441,17 +478,25 @@ func (r *runner) stopIfIdle() bool {
 	return true
 }
 
-func (r *runner) wasCancelled() bool {
+func (r *runner) wasCancelled() (cancelled, terminal bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.cancelled
+	return r.cancelled, r.terminal
 }
 
-// handle claims one request, runs it and reports its outcome, a park or a
-// done or failed result, through the outbox.
+// handle claims one thread turn, runs it and reports its outcome, a park or a
+// done or failed result, through the outbox. The worktree and Claude session
+// stay until the thread ends (closed, cancelled, expired, or child auto-close).
 func (r *runner) handle(ctx context.Context, f RequestFrame) {
 	log := r.log.With("request", f.ID, "sender", f.Sender)
-	claim, err := r.client.Claim(ctx, f.ID, f.Attempt, r.instance)
+	checkout, checkoutErr := r.checkoutFor(f.Repo)
+	sessionDir := r.launcher.Dir
+	if r.cfg.RunsDir != "" && checkout != "" {
+		sessionDir = filepath.Join(r.cfg.RunsDir, runDirName(f.ID))
+	}
+	hasSession := checkoutErr == nil && r.launcher.HasSession(sessionDir, f.ID)
+
+	claim, err := r.client.Claim(ctx, f.ID, f.Attempt, r.instance, hasSession)
 	if err != nil {
 		if IsProblem(err, CodeBusy) || IsProblem(err, CodeNotClaimable) {
 			log.Info("not claimed; waiting for the next push", "attempt", f.Attempt, "error", err)
@@ -462,23 +507,29 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 	}
 	req := claim.Request
 	ref := RunRef{RequestID: req.ID, Attempt: int(req.Attempt), Instance: r.instance, Token: claim.RunToken}
-	log.Info("claimed", "attempt", ref.Attempt, "remaining_usd", claim.RemainingUSD, "remaining_seconds", claim.RemainingSeconds)
+	log.Info("claimed", "attempt", ref.Attempt, "turn", req.Turn, "has_session", hasSession, "remaining_usd", claim.RemainingUSD, "remaining_seconds", claim.RemainingSeconds)
 
-	env := Envelope{RequestID: req.ID, Sender: req.Sender, Granted: req.Granted, RequireApproval: req.RequireApproval}
+	env := Envelope{
+		RequestID:       req.ID,
+		Sender:          req.Sender,
+		Granted:         req.Granted,
+		RequireApproval: req.RequireApproval,
+		DeniedReason:    claim.DeniedReason,
+		DeniedStep:      claim.DeniedStep,
+		NewMessages:     claim.Thread.NewMessages,
+		History:         claim.Thread.History,
+	}
 	if req.ParentID != nil {
 		env.Parent = *req.ParentID
 	}
-	switch {
-	case f.StepHash != nil && *f.StepHash != "":
-		env.ApprovedStep = stepHashPrefix + *f.StepHash // the hook's StepHash form
-		if req.Step != nil {
-			env.ApprovedStepText = *req.Step
-		}
-	case f.State == StateApproved && req.ParkKind != nil && *req.ParkKind == ParkLimit:
+	if claim.ApprovedStepHash != "" {
+		env.ApprovedStep = stepHashPrefix + claim.ApprovedStepHash // the hook's StepHash form
+		env.ApprovedStepText = claim.ApprovedStepText
+	} else if claim.LimitApproved {
 		env.LimitApproved = true
 	}
 
-	checkout, checkoutErr := r.checkoutFor(req.Repo)
+	checkout, checkoutErr = r.checkoutFor(req.Repo)
 	var o Outcome
 	if checkoutErr != nil {
 		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: checkoutErr.Error()}
@@ -489,14 +540,20 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 	} else if dir, err := r.runDir(ctx, req.ID, checkout); err != nil {
 		o = Outcome{State: RunFailed, Code: ReasonRunFailed, Reason: "preparing the run worktree: " + err.Error()}
 	} else {
+		// Best-effort read receipt as the run starts with the messages in its envelope.
+		_ = r.client.MarkThreadRead(ctx, ref)
 		o = r.launcher.Run(ctx, RunSpec{
 			Ref: ref, Envelope: env, Text: req.Text, Dir: dir,
 			BudgetUSD: claim.RemainingUSD, Deadline: time.Duration(claim.RemainingSeconds) * time.Second,
 		})
 	}
-	if r.wasCancelled() {
-		log.Info("run cancelled by the hub; no result posted", "outcome", o.State)
-		r.finish(context.WithoutCancel(ctx), req.ID, checkout)
+	if cancelled, terminal := r.wasCancelled(); cancelled {
+		log.Info("run cancelled by the hub; no result posted", "outcome", o.State, "terminal", terminal)
+		if terminal {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resultPostTimeout)
+			r.finish(cctx, req.ID, checkout)
+			cancel()
+		}
 		return
 	}
 
@@ -515,8 +572,11 @@ func (r *runner) handle(ctx context.Context, f RequestFrame) {
 			"spent_usd", o.SpentUSD, "used_seconds", o.UsedSeconds)
 		return
 	}
-	// The request ends with this result: nothing resumes it.
-	defer r.finish(pctx, req.ID, checkout)
+	// A child thread closes automatically when its turn ends; an ordinary
+	// thread stays open (keeping its worktree and session until closed).
+	if req.ParentID != nil && *req.ParentID != "" {
+		defer r.finish(pctx, req.ID, checkout)
+	}
 	if err := r.cfg.Outbox.Post(pctx, r.hub, o.Result(ref)); err != nil {
 		log.Warn("posting the result failed; kept in the outbox when retryable", "outcome", o.State, "error", err)
 		return

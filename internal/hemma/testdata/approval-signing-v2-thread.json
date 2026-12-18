@@ -1,0 +1,41 @@
+{
+  "request": "thr_01JC9Z4K7QH3",
+  "round": 2,
+  "step": "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c",
+  "scope": "thread",
+  "sender": "homeassistant",
+  "host": "homelab",
+  "thread": [
+    {
+      "seq": 1,
+      "side": "starter",
+      "text": "Check the jellyfin container on homelab."
+    },
+    {
+      "seq": 2,
+      "side": "target",
+      "text": "Jellyfin is up, but /media is at 94%. Should I prune transcodes?"
+    },
+    {
+      "seq": 3,
+      "side": "starter",
+      "text": "Ja, rensa gamla transkoder.\nBehåll allt från idag (åäö)."
+    },
+    {
+      "seq": 4,
+      "side": "target",
+      "text": "Removed 12 GiB of old transcodes; /media is now 81%."
+    },
+    {
+      "seq": 5,
+      "side": "starter",
+      "text": "Restart jellyfin and verify it serves."
+    }
+  ],
+  "content": "a8b77b9ba57ff720d7c61406bff4f459fc7191a83d9af8069190d7246bc383b0",
+  "decision": "approve",
+  "expires": 1762878600,
+  "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECdlQQoEtXqmMMY32VR0Dcw-FOzy7vzBYS4Lr-VcGaK-7wVx4vIaHVcCbdWFt8t7R_PgH6Kj4yPuUdtpqHkXF8A",
+  "key_id": "8f4e43a9ac4dfca21e08b95668284ca508fac30c4a3549f7cac0c5fcf3fed9d8",
+  "signature": "MEQCIDxslIhC2nGhKfTb1_c3ZCjzU71Fggiv4cFfeZqeDdGsAiAjsKxVhc_XPkLTiKjIp6iyD0ZFXTGmbsQy6IUGN2KJNg"
+}

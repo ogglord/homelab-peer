@@ -87,6 +87,7 @@ func serviceCommand(e env) *cli.Command {
 			&cli.StringFlag{Name: "home", Usage: "HOME for the listener and its runs"},
 			&cli.StringFlag{Name: "lock", Usage: "lock file (default: " + serviceLockName + " next to this binary)"},
 			&cli.BoolFlag{Name: "foreground", Usage: "supervise in this process instead of detaching"},
+			&cli.StringFlag{Name: "data-addr-socket", Usage: "tailscaled unix socket to query for data_addr in hello"},
 			// The detached supervisor's inherited lock.
 			&cli.IntFlag{Name: "lock-fd", Hidden: true},
 		},
@@ -110,6 +111,8 @@ type serviceFile struct {
 	Description string            `json:"description"`
 	// RestartOnUpgrade is listen's --restart-on-upgrade.
 	RestartOnUpgrade string `json:"restart_on_upgrade"`
+	// DataAddrSocket is listen's --data-addr-socket.
+	DataAddrSocket string `json:"data_addr_socket"`
 }
 
 // loadServiceFile reads the config file at path; a missing file is empty
@@ -170,6 +173,7 @@ type serviceSettings struct {
 	// RestartOnUpgrade is the installed peer the listener runs from and
 	// restarts on; "" runs Peer and never restarts on an upgrade.
 	RestartOnUpgrade string
+	DataAddrSocket   string
 	// Peer is this binary, Config the config file read.
 	Peer, Config string
 }
@@ -233,6 +237,7 @@ func resolveService(c *cli.Context, peer string, getenv func(string) string) (se
 	}
 	s.Description = pick("description", f.Description)
 	s.RestartOnUpgrade = pick("restart-on-upgrade", f.RestartOnUpgrade)
+	s.DataAddrSocket = pick("data-addr-socket", f.DataAddrSocket)
 	s.Log = pick("log", f.Log)
 	if s.Log == "" {
 		s.Log = filepath.Join(dir, serviceLogName)
@@ -355,6 +360,9 @@ func (s serviceSettings) listenArgs() []string {
 	}
 	if s.RestartOnUpgrade != "" {
 		a = append(a, "--restart-on-upgrade", s.RestartOnUpgrade)
+	}
+	if s.DataAddrSocket != "" {
+		a = append(a, "--data-addr-socket", s.DataAddrSocket)
 	}
 	return a
 }

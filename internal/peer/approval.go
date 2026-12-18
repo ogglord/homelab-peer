@@ -59,14 +59,15 @@ const (
 
 // Prompter delivers approval prompts. The hub calls it outside any
 // transaction; a nil Prompter (the default) delivers nothing and parked
-// requests wait on the dashboard.
+// threads wait on the dashboard.
 type Prompter interface {
-	// SendPrompt delivers the prompt for parked request r's current round
-	// (r.ApprovalCycles, r.Fingerprint) and returns the prompt's id. An error
-	// leaves the round unprompted; the sweep calls it again every SweepEvery.
-	// Delivery must be idempotent per request, round and fingerprint.
-	SendPrompt(ctx context.Context, r Request) (promptID string, err error)
-	// Withdraw reports that parked request r left parked without a decision,
+	// SendPrompt delivers the prompt for parked thread r's current round
+	// (r.ApprovalCycles, r.Fingerprint) with its thread messages up to
+	// r.ParkedSeq and returns the prompt's id. An error leaves the round
+	// unprompted; the sweep calls it again every SweepEvery. Delivery must
+	// be idempotent per thread, round and fingerprint.
+	SendPrompt(ctx context.Context, r Request, msgs []ThreadMessage) (promptID string, err error)
+	// Withdraw reports that parked thread r left parked without a decision,
 	// with why (expired, cancelled or approver changed). r carries the
 	// round's PromptID.
 	Withdraw(ctx context.Context, r Request, reason WithdrawReason)
@@ -84,12 +85,12 @@ const (
 	RefusedNotEnrolled  DecisionRefused = "signed by a phone that is not enrolled"
 	RefusedBadSignature DecisionRefused = "the signature does not verify"
 	RefusedBadDecision  DecisionRefused = "unknown decision"
-	RefusedBadScope     DecisionRefused = "unknown scope, or a whole-request deny"
+	RefusedBadScope     DecisionRefused = "unknown scope, or a whole-thread deny"
 	RefusedUnknown      DecisionRefused = "unknown request"
 	RefusedNotParked    DecisionRefused = "the request is not waiting for a decision"
 	RefusedStale        DecisionRefused = "the request is no longer at this round and fingerprint"
 	RefusedExpired      DecisionRefused = "the decision or the park has expired"
-	RefusedScope        DecisionRefused = "this park cannot be approved for the whole request"
+	RefusedScope        DecisionRefused = "this park cannot be approved for the whole thread"
 )
 
 func (r DecisionRefused) Error() string { return "peer: decision refused: " + string(r) }
@@ -103,8 +104,9 @@ func (r DecisionRefused) Error() string { return "peer: decision refused: " + st
 //
 // Approve moves parked to approved: a step park's step hash is the one call
 // the next run may make, and a limit park raises the allowance by
-// AllowanceUSD and AllowanceSeconds. A whole-request approval also grants
-// the request. Deny finishes the request as denied with its result message.
+// AllowanceUSD and AllowanceSeconds. A whole-thread approval also grants
+// the thread. Deny ends the current turn as denied (moving the thread to idle
+// unless it is a child thread or a starter reply is already waiting).
 func (s *Service) ApplyDecision(ctx context.Context, d hemma.Decision) (Request, error) {
 	r, replayed, err := s.transitionDecide(ctx, d, s.now())
 	if err != nil {
@@ -116,12 +118,17 @@ func (s *Service) ApplyDecision(ctx context.Context, d hemma.Decision) (Request,
 	return r, nil
 }
 
-// prompt sends parked request r's prompt and records its delivery.
+// prompt sends parked thread r's prompt and records its delivery.
 func (s *Service) prompt(ctx context.Context, r Request) {
 	if s.prompter == nil || r.State != ReqParked {
 		return
 	}
-	id, err := s.prompter.SendPrompt(ctx, r)
+	msgs, err := s.st.ThreadMessagesUpTo(ctx, r.ID, r.ParkedSeq)
+	if err != nil {
+		s.log.Warn("peer approval prompt: reading thread messages failed", "request_id", r.ID, "error", err)
+		return
+	}
+	id, err := s.prompter.SendPrompt(ctx, r, msgs)
 	if err != nil {
 		s.log.Warn("peer approval prompt not delivered; the sweep retries", "request_id", r.ID, "round", r.ApprovalCycles, "error", err)
 		return

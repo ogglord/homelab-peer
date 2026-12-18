@@ -32,7 +32,7 @@ func newPrompter(t *testing.T) (*Prompter, *hemmaHub, *fakeHub, phone) {
 func TestPromptBody(t *testing.T) {
 	t.Parallel()
 	p, hh, _, ph := newPrompter(t)
-	id, err := p.SendPrompt(context.Background(), parkedStep())
+	id, err := p.SendPrompt(context.Background(), parkedStep(), nil)
 	if err != nil || id != "ap_new" {
 		t.Fatalf("id=%q err=%v", id, err)
 	}
@@ -57,7 +57,11 @@ func TestPromptBounds(t *testing.T) {
 	r := parkedStep()
 	r.Text = strings.Repeat("😀", 3000) // 6000 UTF-16 units
 	r.ParkReason = strings.Repeat("ord ", 200)
-	if _, err := p.SendPrompt(context.Background(), r); err != nil {
+	msgs := []peer.ThreadMessage{
+		{Seq: 1, Side: peer.SideStarter, Text: r.Text},
+		{Seq: 2, Side: peer.SideTarget, Text: strings.Repeat("x", 800)},
+	}
+	if _, err := p.SendPrompt(context.Background(), r, msgs); err != nil {
 		t.Fatal(err)
 	}
 	b := hh.prompts[0]
@@ -70,6 +74,14 @@ func TestPromptBounds(t *testing.T) {
 	if _, ok := b["url"]; ok {
 		t.Error("url sent without one set")
 	}
+	thr, _ := b["thread"].([]any)
+	if len(thr) != 2 {
+		t.Fatalf("thread len = %d", len(thr))
+	}
+	targetText := thr[1].(map[string]any)["text"].(string)
+	if n := len(utf16.Encode([]rune(targetText))); n > 500 {
+		t.Errorf("target thread message is %d UTF-16 units, want <= 500", n)
+	}
 }
 
 // A limit park carries no step; the prompt says what approving does.
@@ -78,7 +90,7 @@ func TestPromptStepForLimit(t *testing.T) {
 	p, hh, _, _ := newPrompter(t)
 	limit := parkedStep()
 	limit.ParkKind, limit.Step, limit.Tool, limit.SpentUSD = peer.ParkLimit, "", "", 10.25
-	if _, err := p.SendPrompt(context.Background(), limit); err != nil {
+	if _, err := p.SendPrompt(context.Background(), limit, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := hh.prompts[0]["step"].(string); !strings.HasPrefix(s, "Raise the allowance by 10 USD and 2 h") || hh.prompts[0]["kind"] != "limit" {
@@ -90,7 +102,7 @@ func TestPromptWithoutApproverFails(t *testing.T) {
 	t.Parallel()
 	p, hh, fh, _ := newPrompter(t)
 	fh.approver = nil
-	if _, err := p.SendPrompt(context.Background(), parkedStep()); err == nil {
+	if _, err := p.SendPrompt(context.Background(), parkedStep(), nil); err == nil {
 		t.Fatal("no error without an enrolled phone")
 	}
 	if len(hh.prompts) != 0 {

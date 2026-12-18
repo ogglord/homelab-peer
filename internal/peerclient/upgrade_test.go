@@ -94,8 +94,8 @@ func TestListenerUpgradeWaitsForTheRun(t *testing.T) {
 	if !ok || !errors.Is(err, peerclient.ErrUpgraded) {
 		t.Fatalf("returned %v (%v), want ErrUpgraded\nlog:\n%s", err, ok, r.logs.String())
 	}
-	if got := r.hub.Get("req-up"); got.State != peer.ReqDone {
-		t.Fatalf("request %s %s, want the run's result reported first", got.State, got.Reason)
+	if got := r.hub.Get("req-up"); got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnDone {
+		t.Fatalf("request %s outcome %s %s, want the run's result reported first", got.State, got.LastTurnOutcome, got.Reason)
 	}
 }
 

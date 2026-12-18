@@ -1,8 +1,8 @@
 hemma-approval-v2
-request=req_01JC9Z4K7QH3
+request=thr_01JC9Z4K7QH3
 round=2
 step=b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c
-scope=request
-content=b00d4fba4cd73eff8e93d51b4597a61445e225ed731f081197d5e3e88066267d
+scope=thread
+content=a8b77b9ba57ff720d7c61406bff4f459fc7191a83d9af8069190d7246bc383b0
 decision=approve
 expires=1762878600

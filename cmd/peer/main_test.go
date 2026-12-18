@@ -257,7 +257,7 @@ func TestListPrintsRequestsAndMessages(t *testing.T) {
 	if len(ms) != 1 || ms[0].(map[string]any)["request_id"] != "req-1" {
 		t.Fatalf("messages %v", ms)
 	}
-	r = peerCmd("", "--json", "--hub", ha.URL(), "list", "--state", "done")
+	r = peerCmd("", "--json", "--hub", ha.URL(), "list", "--state", "idle")
 	if r.code != 0 || len(r.json(t, r.out)["requests"].([]any)) != 0 {
 		t.Fatalf("filtered list: %+v", r)
 	}
@@ -330,7 +330,7 @@ func TestWaitLiveProgressReturnOnParkAndMarksResultRead(t *testing.T) {
 
 	// Send request and drive it through claim -> status -> park -> wait --return-on-park.
 	h.Request(homelabCaller, "req-live", "homeassistant", "check sensors")
-	claim, err := haCl.Claim(context.Background(), "req-live", 0, "ha-1")
+	claim, err := haCl.Claim(context.Background(), "req-live", 0, "ha-1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +376,7 @@ func TestWaitLiveProgressReturnOnParkAndMarksResultRead(t *testing.T) {
 
 	// Now test a request that completes and verify `peer wait` marks its result read.
 	h.Request(homelabCaller, "req-done", "homeassistant", "say hi")
-	claim2, err := haCl.Claim(context.Background(), "req-done", 0, "ha-1")
+	claim2, err := haCl.Claim(context.Background(), "req-done", 0, "ha-1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +419,7 @@ func TestStatusShowListAndHosts(t *testing.T) {
 	// Create two requests: one homelab->homeassistant with multiline summary, one homelab->other.
 	h.Request(homelabCaller, "req-s1", "homeassistant", "line 1\nline 2 prompt")
 	h.Request(homelabCaller, "req-s2", "otherhost", "other prompt")
-	claim, err := haCl.Claim(context.Background(), "req-s1", 0, "ha-1")
+	claim, err := haCl.Claim(context.Background(), "req-s1", 0, "ha-1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestStatusShowListAndHosts(t *testing.T) {
 	if rs.code != 0 {
 		t.Fatalf("status: %+v", rs)
 	}
-	for _, want := range []string{"state:           done", "attempts:        1", "approval rounds: 0", "first summary line"} {
+	for _, want := range []string{"state:           idle", "last turn:       done", "attempts:        1", "approval rounds: 0", "first summary line"} {
 		if !strings.Contains(rs.out, want) {
 			t.Fatalf("status missing %q:\n%s", want, rs.out)
 		}
@@ -488,7 +488,7 @@ func TestCancelSenderOnlyQueueFreeAndRaceGuard(t *testing.T) {
 
 	h.Request(homelabCaller, "req-c1", "homeassistant", "long task")
 	h.Request(homelabCaller, "req-c2", "homeassistant", "queued task")
-	claim, err := haCl.Claim(context.Background(), "req-c1", 0, "ha-1")
+	claim, err := haCl.Claim(context.Background(), "req-c1", 0, "ha-1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +522,7 @@ func TestCancelSenderOnlyQueueFreeAndRaceGuard(t *testing.T) {
 	}
 
 	// Target's queue is freed: req-c2 can now be claimed and finished!
-	claim2, err := haCl.Claim(context.Background(), "req-c2", 0, "ha-1")
+	claim2, err := haCl.Claim(context.Background(), "req-c2", 0, "ha-1", false)
 	if err != nil {
 		t.Fatalf("claim req-c2 after cancel: %v", err)
 	}
@@ -532,11 +532,14 @@ func TestCancelSenderOnlyQueueFreeAndRaceGuard(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if rClose := peerCmd("", "--json", "--hub", lab.URL(), "close", "req-c2"); rClose.code != 0 {
+		t.Fatalf("close req-c2: %+v", rClose)
+	}
 
-	// Cancelling an already-done request returns 409 already_terminal.
+	// Cancelling an already-closed thread returns 409 already_terminal.
 	rcDone := peerCmd("", "--json", "--hub", lab.URL(), "cancel", "req-c2")
 	if rcDone.code == 0 || rcDone.json(t, rcDone.stderr)["code"] != "already_terminal" {
-		t.Fatalf("cancel already done: %+v", rcDone)
+		t.Fatalf("cancel already closed: %+v", rcDone)
 	}
 }
 
@@ -583,5 +586,68 @@ func TestSendRequestWithRequireApprovalFlag(t *testing.T) {
 	rt := peerCmd("", "--hub", lab.URL(), "status", "req-ra")
 	if rt.code != 0 || !strings.Contains(rt.out, "require approval: true") {
 		t.Fatalf("status text: %+v", rt)
+	}
+}
+
+func TestReplyCloseAndShowThread(t *testing.T) {
+	t.Parallel()
+	h := hubtest.New(t)
+	ha, lab := h.Serve(haCaller), h.Serve(homelabCaller)
+	haCl, err := peerclient.New(ha.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := haCl.Hello(context.Background(), peerclient.Hello{Instance: "ha-1", StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: send, claim, post done.
+	h.Request(homelabCaller, "thr-1", "homeassistant", "check nginx")
+	claim1, err := haCl.Claim(context.Background(), "thr-1", 0, "ha-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := haCl.PostResult(context.Background(), peerclient.ResultPost{
+		RequestID: "thr-1", Attempt: claim1.Request.Attempt, Instance: "ha-1",
+		Outcome: peerclient.StateDone, Summary: "nginx is up",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2: starter sends a reply via CLI, target answers.
+	rep := peerCmd("", "--json", "--hub", lab.URL(), "reply", "thr-1", "check", "caddy", "too")
+	if rep.code != 0 {
+		t.Fatalf("reply: %+v", rep)
+	}
+	claim2, err := haCl.Claim(context.Background(), "thr-1", claim1.Request.Attempt, "ha-1", true)
+	if err != nil {
+		t.Fatalf("claim turn 2: %v", err)
+	}
+	if _, err := haCl.PostResult(context.Background(), peerclient.ResultPost{
+		RequestID: "thr-1", Attempt: claim2.Request.Attempt, Instance: "ha-1",
+		Outcome: peerclient.StateDone, Summary: "caddy is up",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// peer show displays all 4 messages across both turns.
+	show := peerCmd("", "--hub", lab.URL(), "show", "thr-1")
+	if show.code != 0 {
+		t.Fatalf("show: %+v", show)
+	}
+	for _, want := range []string{"check nginx", "nginx is up", "check caddy too", "caddy is up"} {
+		if !strings.Contains(show.out, want) {
+			t.Fatalf("show missing %q:\n%s", want, show.out)
+		}
+	}
+
+	// peer close closes the thread; replying after close fails with already_terminal.
+	cl := peerCmd("", "--json", "--hub", lab.URL(), "close", "thr-1")
+	if cl.code != 0 || cl.json(t, cl.out)["request"].(map[string]any)["state"] != "closed" {
+		t.Fatalf("close: %+v", cl)
+	}
+	repAfter := peerCmd("", "--json", "--hub", lab.URL(), "reply", "thr-1", "too late")
+	if repAfter.code == 0 || repAfter.json(t, repAfter.stderr)["code"] != "already_terminal" {
+		t.Fatalf("reply after close: %+v", repAfter)
 	}
 }

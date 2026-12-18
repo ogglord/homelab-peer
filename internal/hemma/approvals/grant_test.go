@@ -29,9 +29,19 @@ func (p phone) signPrompt(t *testing.T, seq int64, pr map[string]any, scope, dec
 	num := func(k string) int64 { f, _ := pr[k].(float64); return int64(f) }
 	request, fp, round, expires := str("request"), str("fingerprint"), num("round"), num("expires_at")
 	text := hemma.SignedText(request, round, fp, decision, expires)
-	if scope == hemma.ScopeRequest {
-		content := hemma.RequestContentHash(request, str("sender"), str("host"), str("text"))
-		text = hemma.SignedTextRequest(request, round, fp, content, expires)
+	if scope == hemma.ScopeThread {
+		var msgs []hemma.ThreadMsg
+		if raw, ok := pr["thread"].([]any); ok {
+			for _, it := range raw {
+				m, _ := it.(map[string]any)
+				s, _ := m["side"].(string)
+				txt, _ := m["text"].(string)
+				sq, _ := m["seq"].(float64)
+				msgs = append(msgs, hemma.ThreadMsg{Seq: int64(sq), Side: s, Text: txt})
+			}
+		}
+		content := hemma.ThreadContentHash(request, str("sender"), str("host"), msgs)
+		text = hemma.SignedTextThread(request, round, fp, content, expires)
 	}
 	sum := sha256.Sum256([]byte(text))
 	sig, err := ecdsa.SignASN1(rand.Reader, p.key, sum[:])
@@ -89,11 +99,11 @@ func (e *grantEnv) park(t *testing.T, id, text string, grantable bool) map[strin
 	ctx := context.Background()
 	e.hub.Request(e.ha, id, "homelab", text)
 	svc := e.hub.Service()
-	r, token, err := svc.Claim(ctx, e.homel, id, e.hub.Get(id).Attempt, "homelab-1")
+	co, err := svc.Claim(ctx, e.homel, id, e.hub.Get(id).Attempt, "homelab-1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Park(ctx, e.homel, peer.ParkIn{ID: id, Instance: "homelab-1", Token: token, Attempt: r.Attempt,
+	if _, err := svc.Park(ctx, e.homel, peer.ParkIn{ID: id, Instance: "homelab-1", Token: co.RunToken, Attempt: co.Request.Attempt,
 		Tool: "Bash", Step: "git -C /srv/hemma log --oneline -5", Grantable: grantable}); err != nil {
 		t.Fatal(err)
 	}
@@ -127,16 +137,16 @@ const grantText = "Kolla diskutrymmet på homelab.\nSvara med det du hittar."
 // park offers both scopes with the text uncut; the phone's v2 signature
 // applies and grants the request; replaying the same decision (as after a
 // Hemma restore) is quiet and reports applied again without a refusal.
-func TestWholeRequestApprovalEndToEnd(t *testing.T) {
+func TestWholeThreadApprovalEndToEnd(t *testing.T) {
 	t.Parallel()
 	e := newGrantEnv(t)
 	pr := e.park(t, "r1", grantText, true)
-	if fmt.Sprint(pr["scopes"]) != "[step request]" || pr["text"] != grantText {
+	if fmt.Sprint(pr["scopes"]) != "[step thread]" || pr["text"] != grantText {
 		t.Fatalf("prompt scopes %v text %q", pr["scopes"], pr["text"])
 	}
-	d := e.phone.signPrompt(t, e.next(), pr, hemma.ScopeRequest, hemma.DecisionApprove)
+	d := e.phone.signPrompt(t, e.next(), pr, hemma.ScopeThread, hemma.DecisionApprove)
 	if got := e.decide(t, d); got.state != hemma.StateApplied {
-		t.Fatalf("whole-request decision: %+v", got)
+		t.Fatalf("whole-thread decision: %+v", got)
 	}
 	r := e.hub.Get("r1")
 	if r.State != peer.ReqApproved || !r.Granted() || r.StepHash == "" {
@@ -209,8 +219,8 @@ func TestStepApprovalIsUnchanged(t *testing.T) {
 	if r := e.hub.Get("r1"); r.State != peer.ReqApproved || r.Granted() {
 		t.Fatalf("after a step approval: %+v", r)
 	}
-	if got := e.decide(t, e.phone.signPrompt(t, e.next(), pr, hemma.ScopeRequest, hemma.DecisionApprove)); got.state != hemma.StateRefused {
-		t.Fatalf("whole-request decision after the round's step approval: %+v", got)
+	if got := e.decide(t, e.phone.signPrompt(t, e.next(), pr, hemma.ScopeThread, hemma.DecisionApprove)); got.state != hemma.StateRefused {
+		t.Fatalf("whole-thread decision after the round's step approval: %+v", got)
 	}
 	if r := e.hub.Get("r1"); r.Granted() {
 		t.Fatalf("granted after the round was decided: %+v", r)

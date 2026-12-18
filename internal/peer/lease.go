@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"time"
 )
@@ -29,6 +30,7 @@ type HelloIn struct {
 	SupportsRequireApproval bool
 	Version                 string // the listener's build commit
 	Description             string // short line on what this host is for; "" when unset
+	DataAddr                string // optional tailnet IPv4 reported by the HA add-on's tailscaled
 }
 
 // Hello registers c's listener instance. The newest start wins: an instance
@@ -53,12 +55,20 @@ func (s *Service) Hello(ctx context.Context, c Caller, in HelloIn) (HelloResult,
 			return HelloResult{}, invalid("run ids must be 1 to 64 characters")
 		}
 	}
+	if in.DataAddr != "" {
+		if len(in.DataAddr) > 64 {
+			return HelloResult{}, invalid("data_addr must be a valid IP address")
+		}
+		if _, err := netip.ParseAddr(in.DataAddr); err != nil {
+			return HelloResult{}, invalid("data_addr must be a valid IP address")
+		}
+	}
 	receipt := s.now()
 	ok, err := s.st.Hello(ctx, c.Host, instance, startedAt, receipt)
 	if err != nil {
 		return HelloResult{}, err
 	}
-	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200)) {
+	if !ok || !s.broker.setInstance(c.Host, instance, startedAt, in.GateUnverified, in.SupportsRequireApproval, in.Version, Bounded(in.Description, 200), in.DataAddr) {
 		return HelloResult{}, ErrSuperseded
 	}
 
@@ -90,9 +100,9 @@ func (s *Service) lease(ctx context.Context, host, instance string, runs []strin
 		if !r.ClaimedAt.Before(cutoff) {
 			continue
 		}
-		spec := runFinish(r, ReqFailed, FailListenerLost, receipt)
+		spec := runTurnEnd(r, TurnFailed, FailListenerLost, receipt)
 		spec.ClaimedBefore = &cutoff
-		won, err := s.transitionFinish(ctx, trLose, spec)
+		won, err := s.transitionEndTurn(ctx, trLose, spec)
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +124,7 @@ func (s *Service) cancelList(ctx context.Context, host, instance string, runs []
 		if err != nil {
 			return nil, err
 		}
-		held := ok && r.Target == host && r.State == ReqRunning && r.Instance == instance
+		held := ok && r.Target == host && (r.State == ReqRunning || r.State == ReqParked) && r.Instance == instance
 		pending := ok && r.Target == host && r.State.claimable()
 		if !held && !pending {
 			cancel = append(cancel, id)
@@ -123,31 +133,49 @@ func (s *Service) cancelList(ctx context.Context, host, instance string, runs []
 	return cancel, nil
 }
 
-// Sweep ends every request whose deadline is due at now: queued and parked
-// ones expire, running ones fail with timeout. Each is a compare-and-set on
-// the due deadline, so a transition that moved the request first wins. It
-// runs every SweepEvery and before every prune.
+// Sweep handles thread and turn expiries due at now:
+//  1. Open threads whose 7-day closes_at is due expire (stopping any running
+//     turn and withdrawing any park).
+//  2. Open turns whose deadline_at is due end: running turns fail with
+//     timeout, queued/parked/approved turns expire (the thread stays open as
+//     idle unless it is a child thread).
+//
+// Each is a compare-and-set on the due timestamp, so a transition that moved
+// the thread first wins. It runs every SweepEvery and before every prune.
 func (s *Service) Sweep(ctx context.Context, now time.Time) (int, error) {
-	due, err := s.st.DueRequests(ctx, now)
+	n := 0
+	closing, err := s.st.ClosingThreads(ctx, now)
 	if err != nil {
 		return 0, err
+	}
+	for _, r := range closing {
+		won, err := s.transitionExpireThread(ctx, r.ID, now)
+		if err != nil {
+			return n, err
+		}
+		if won {
+			n++
+		}
+	}
+	due, err := s.st.DueRequests(ctx, now)
+	if err != nil {
+		return n, err
 	}
 	if s.afterDue != nil {
 		s.afterDue()
 	}
-	n := 0
 	for _, r := range due {
 		var tr transitionName
-		var spec FinishSpec
+		var spec TurnEndSpec
 		if r.State == ReqRunning {
 			tr = trLose
-			spec = runFinish(r, ReqFailed, FailTimeout, now)
+			spec = runTurnEnd(r, TurnFailed, FailTimeout, now)
 		} else {
-			tr = trExpire
-			spec = FinishSpec{ID: r.ID, To: ReqExpired, Now: now}
+			tr = trExpireTurn
+			spec = TurnEndSpec{ID: r.ID, Outcome: TurnExpired, MarkDelivered: true, Now: now}
 		}
 		spec.DueBy = &now
-		won, err := s.transitionFinish(ctx, tr, spec)
+		won, err := s.transitionEndTurn(ctx, tr, spec)
 		if err != nil {
 			return n, err
 		}
@@ -183,7 +211,7 @@ func (s *Service) loseSilentHosts(ctx context.Context, now time.Time) (int, erro
 			return n, err
 		}
 		for _, r := range running {
-			won, err := s.transitionFinish(ctx, trLose, runFinish(r, ReqFailed, FailListenerLost, now))
+			won, err := s.transitionEndTurn(ctx, trLose, runTurnEnd(r, TurnFailed, FailListenerLost, now))
 			if err != nil {
 				return n, err
 			}

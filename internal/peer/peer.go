@@ -251,10 +251,11 @@ type PeerHost struct {
 	VersionState string
 	Gate         string // "verified", "unverified", or "unknown"
 	Description  string
+	DataAddr     string
 }
 
 // PeerHosts returns every known host with its live listener state, busy flag,
-// version, gate state and description.
+// version, gate state, description and optional data address.
 func (s *Service) PeerHosts(ctx context.Context) ([]PeerHost, error) {
 	hosts, err := s.st.Hosts(ctx)
 	if err != nil {
@@ -270,7 +271,7 @@ func (s *Service) PeerHosts(ctx context.Context) ([]PeerHost, error) {
 	}
 	out := make([]PeerHost, 0, len(hosts))
 	for _, h := range hosts {
-		up, contact, gateUnverified, ver, desc := s.broker.hostSnapshot(h.Name)
+		up, contact, gateUnverified, ver, desc, dataAddr := s.broker.hostSnapshot(h.Name)
 		lastSeen := h.LastSeenAt
 		if contact.After(lastSeen) {
 			lastSeen = contact
@@ -292,6 +293,7 @@ func (s *Service) PeerHosts(ctx context.Context) ([]PeerHost, error) {
 			VersionState: versionState(ver, s.cfg.Version),
 			Gate:         gate,
 			Description:  desc,
+			DataAddr:     dataAddr,
 		})
 	}
 	return out, nil

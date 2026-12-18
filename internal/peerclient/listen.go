@@ -67,7 +67,10 @@ type Listener struct {
 	Version string
 	// Description is sent in every hello: a short line on what this host is for.
 	Description string
-	Log         *slog.Logger
+	// DataAddrSocket, when set (the HA add-on's tailscaled socket), is queried
+	// for the add-on's tailnet IPv4 and sent in every hello as data_addr.
+	DataAddrSocket string
+	Log            *slog.Logger
 
 	MinBackoff, MaxBackoff, IdleTimeout time.Duration
 }
@@ -198,6 +201,9 @@ type session struct {
 func (s *session) run(ctx context.Context, opened func()) error {
 	l := s.l
 	hello := Hello{Instance: l.Instance, StartedAt: l.StartedAt, Version: l.Version, Description: l.Description}
+	if l.DataAddrSocket != "" {
+		hello.DataAddr = DataAddrFromSocket(ctx, l.DataAddrSocket)
+	}
 	if s.runs != nil {
 		// Reports first: the hub judges the lease on this hello, and a
 		// report it takes now needs no lease.
@@ -219,7 +225,7 @@ func (s *session) run(ctx context.Context, opened func()) error {
 	if s.runs != nil {
 		s.runs.cancelRuns(id.Cancel)
 		onRequest = func(f RequestFrame) error { s.runs.push(f); return nil }
-		onCancel = func(reqID string) error { s.runs.cancelRuns([]string{reqID}); return nil }
+		onCancel = func(reqID string) error { s.runs.closeThreads([]string{reqID}); return nil }
 		var cancel context.CancelCauseFunc
 		streamCtx, cancel = context.WithCancelCause(ctx)
 		defer cancel(nil)

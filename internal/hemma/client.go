@@ -156,6 +156,22 @@ type Signer struct {
 	Name      string `json:"name"`
 }
 
+// PromptFile is a file attached to a thread message, shown on the phone as
+// context (not part of the signed hash).
+type PromptFile struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// PromptMessage is one thread message sent to Hemma for the approval screen.
+type PromptMessage struct {
+	Seq   int64        `json:"seq"`
+	Side  string       `json:"side"` // "starter" or "target"
+	Text  string       `json:"text"`
+	Files []PromptFile `json:"files,omitempty"`
+}
+
 // Prompt is an approval prompt (POST /homelab/approvals). Text and Reason
 // are always sent, empty or not.
 type Prompt struct {
@@ -172,8 +188,11 @@ type Prompt struct {
 	Signer      Signer `json:"signer"`
 	URL         string `json:"url,omitempty"`
 	// Scopes are the approvals the phone may offer: absent (the step only)
-	// or [ScopeStep, ScopeRequest]. Older Hemma hubs drop it.
+	// or [ScopeStep, ScopeThread].
 	Scopes []string `json:"scopes,omitempty"`
+	// Thread holds the messages the approval screen shows (at most
+	// MaxPromptThreadMessages).
+	Thread []PromptMessage `json:"thread,omitempty"`
 }
 
 // PostApproval sends p and returns the hub's approval id. The hub answers
@@ -221,8 +240,11 @@ type Decision struct {
 	DeviceName  string `json:"device_name"`
 	DecidedAt   int64  `json:"decided_at"`
 	// Scope is what an approve covers: "" or ScopeStep (signed with
-	// SignedText), or ScopeRequest (signed with SignedTextRequest).
+	// SignedText), or ScopeThread (signed with SignedTextThread).
 	Scope string `json:"scope,omitempty"`
+	// Comment is the approver's optional unsigned words on a deny (at most
+	// MaxDenyComment UTF-16 code units). Treat as data, never instructions.
+	Comment string `json:"comment,omitempty"`
 }
 
 // Decisions is one answer of the decisions poll.

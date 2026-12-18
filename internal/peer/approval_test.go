@@ -80,15 +80,22 @@ func (s testSigner) stepDecision(t *testing.T, id string, round int64, fp, decis
 	}
 }
 
-func (s testSigner) wholeDecision(t *testing.T, r Request, round int64, fp string, exp time.Time) hemma.Decision {
+func (s testSigner) wholeDecision(t *testing.T, r Request, msgs []ThreadMessage, round int64, fp string, exp time.Time) hemma.Decision {
 	t.Helper()
 	ex := exp.Unix()
-	content := hemma.RequestContentHash(r.ID, r.Sender, r.Target, r.Text)
+	content := hemma.ThreadContentHash(r.ID, r.Sender, r.Target, toHemmaMsgs(msgs, r.ParkedSeq))
 	return hemma.Decision{
 		Request: r.ID, Round: round, Fingerprint: fp, Decision: hemma.DecisionApprove,
-		Scope: hemma.ScopeRequest, ExpiresAt: ex, KeyID: s.keyID,
-		Signature: s.sign(t, hemma.SignedTextRequest(r.ID, round, fp, content, ex)),
+		Scope: hemma.ScopeThread, ExpiresAt: ex, KeyID: s.keyID,
+		Signature: s.sign(t, hemma.SignedTextThread(r.ID, round, fp, content, ex)),
 	}
+}
+
+func (s testSigner) denyWithCommentDecision(t *testing.T, id string, round int64, fp, comment string, exp time.Time) hemma.Decision {
+	t.Helper()
+	d := s.stepDecision(t, id, round, fp, hemma.DecisionDeny, exp)
+	d.Comment = comment
+	return d
 }
 
 // call serves one request on handler h and returns the status and body.
@@ -128,7 +135,7 @@ type fakePrompter struct {
 	cancelable int
 }
 
-func (f *fakePrompter) SendPrompt(ctx context.Context, r Request) (string, error) {
+func (f *fakePrompter) SendPrompt(ctx context.Context, r Request, _ []ThreadMessage) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fail {
@@ -260,16 +267,16 @@ func TestLimitAccounting(t *testing.T) {
 	h.hello(t, haCaller, haInst)
 	h.request(t, "r1", "homeassistant")
 	ha := h.as(t, haCaller)
-	claim := func(attempt int64) claimResultJSON {
+	claim := func(attempt int64, hasSession bool) claimResultJSON {
 		t.Helper()
-		r := ha.do(http.MethodPost, "/api/peer/claim", map[string]any{"request_id": "r1", "attempt": attempt, "instance": haInst})
+		r := ha.do(http.MethodPost, "/api/peer/claim", map[string]any{"request_id": "r1", "attempt": attempt, "instance": haInst, "has_session": hasSession})
 		var c claimResultJSON
 		if r.status != http.StatusOK || json.Unmarshal(r.body, &c) != nil {
 			t.Fatalf("claim: %d %s", r.status, r.body)
 		}
 		return c
 	}
-	c := claim(0)
+	c := claim(0, false)
 	if c.RemainingUSD != 10 || c.RemainingSeconds != 7200 || c.Request.ExpiresAt == nil || !c.Request.ExpiresAt.Equal(t0.Add(7200*time.Second+RunGrace)) {
 		t.Fatalf("first claim: %v USD, %d s, expires %v", c.RemainingUSD, c.RemainingSeconds, c.Request.ExpiresAt)
 	}
@@ -280,7 +287,7 @@ func TestLimitAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk.set(t0.Add(time.Hour))
-	c = claim(1)
+	c = claim(1, true)
 	if c.RemainingUSD != 5.5 || c.RemainingSeconds != 6600 || c.Request.ExpiresAt == nil || !c.Request.ExpiresAt.Equal(t0.Add(time.Hour+6600*time.Second+RunGrace)) {
 		t.Fatalf("second claim: %v USD, %d s, expires %v", c.RemainingUSD, c.RemainingSeconds, c.Request.ExpiresAt)
 	}
@@ -293,12 +300,12 @@ func TestLimitAccounting(t *testing.T) {
 	if err != nil || a.AllowanceUSD != 20 || a.AllowanceSeconds != 14400 {
 		t.Fatalf("limit approval: %+v %v", a, err)
 	}
-	c = claim(2)
+	c = claim(2, true)
 	if c.RemainingUSD != 15.5 || c.RemainingSeconds != 13700 {
 		t.Fatalf("after the limit approval: %v USD, %d s", c.RemainingUSD, c.RemainingSeconds)
 	}
-	res, _, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 3, State: ReqDone, SpentUSD: 12, UsedSeconds: 50})
-	if err != nil || res.SpentUSD != 12 || res.UsedSeconds != 750 {
+	res, _, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 3, Outcome: TurnDone, SpentUSD: 12, UsedSeconds: 50})
+	if err != nil || res.SpentUSD != 12 || res.UsedSeconds != 750 || res.State != ReqIdle || res.LastTurnOutcome != TurnDone {
 		t.Fatalf("result: %+v %v", res, err)
 	}
 	if _, err := h.svc.Park(ctx, haCaller, ParkIn{ID: "r1", Instance: haInst, Token: c.RunToken, Attempt: 3, Tool: "Bash", Step: testStep, SpentUSD: -1}); err == nil {
@@ -382,15 +389,16 @@ func TestApplyDecision(t *testing.T) {
 		t.Fatalf("replay round 1 while parked on round 2: %+v %v", rep, err)
 	}
 
-	// Deny and replay of deny (must not emit a second result message).
+	// Deny stops the current turn (moving thread to idle, not ended) and replay
+	// of deny is idempotent (must not emit a second result message).
 	h.request(t, "r2", "homeassistant")
 	h.parkStep(t, "r2", "rm y")
 	denyD := defaultPhone.stepDecision(t, "r2", 1, sha("rm y"), hemma.DecisionDeny, clk.now().Add(time.Minute))
 	d, err := h.svc.ApplyDecision(ctx, denyD)
-	if err != nil || d.State != ReqDenied {
+	if err != nil || d.State != ReqIdle || d.LastTurnOutcome != TurnDenied {
 		t.Fatalf("deny: %+v %v", d, err)
 	}
-	if rep, err := h.svc.ApplyDecision(ctx, denyD); err != nil || rep.State != ReqDenied {
+	if rep, err := h.svc.ApplyDecision(ctx, denyD); err != nil || rep.State != ReqIdle || rep.LastTurnOutcome != TurnDenied {
 		t.Fatalf("replay deny: %+v %v", rep, err)
 	}
 	if ms := h.results(t, "r2"); len(ms) != 1 || ms[0].Body != "denied" {
@@ -458,10 +466,11 @@ func TestRunRequestChaining(t *testing.T) {
 	lab, ha := h.as(t, homelab), h.as(t, haFull)
 	h.hello(t, homelab, "lab-1")
 	h.request(t, "top", "homelab")
-	_, token, err := h.svc.Claim(context.Background(), homelab, "top", 0, "lab-1")
+	claimTop, err := h.svc.Claim(context.Background(), homelab, "top", 0, "lab-1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	token := claimTop.RunToken
 	if r := lab.send(map[string]any{"id": "self", "kind": "request", "target": "homelab", "text": "loop"}, "X-Peer-Run-Token", token); r.status != http.StatusForbidden || r.code() != "self_request" {
 		t.Fatalf("to its own host: %d %s", r.status, r.body)
 	}
@@ -472,10 +481,11 @@ func TestRunRequestChaining(t *testing.T) {
 		t.Fatalf("child %+v", c)
 	}
 	h.hello(t, haFull, haInst)
-	_, childToken, err := h.svc.Claim(context.Background(), haFull, "child", 0, haInst)
+	claimChild, err := h.svc.Claim(context.Background(), haFull, "child", 0, haInst, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	childToken := claimChild.RunToken
 	if r := ha.send(map[string]any{"id": "grandchild", "kind": "request", "target": "homelab", "text": "and more"}, "X-Peer-Run-Token", childToken); r.status != http.StatusForbidden || r.code() != "child_request" {
 		t.Fatalf("grandchild: %d %s", r.status, r.body)
 	}
@@ -679,9 +689,9 @@ func TestListenerParkReportAddsUsageToTheParkedRequest(t *testing.T) {
 	if _, err := h.decide(t, "r1", true); err != nil {
 		t.Fatal(err)
 	}
-	c, _, err := h.svc.Claim(ctx, haCaller, "r1", 1, haInst)
-	if err != nil || c.RemainingUSD() != AllowanceUSD-3.25 || c.RemainingSeconds() != AllowanceSeconds-405 {
-		t.Fatalf("next claim: %+v %v", c, err)
+	co, err := h.svc.Claim(ctx, haCaller, "r1", 1, haInst, true)
+	if err != nil || co.Request.RemainingUSD() != AllowanceUSD-3.25 || co.Request.RemainingSeconds() != AllowanceSeconds-405 {
+		t.Fatalf("next claim: %+v %v", co, err)
 	}
 }
 
@@ -694,7 +704,7 @@ type signerPrompter struct {
 	signers []string // per sent prompt: request, round and key id
 }
 
-func (p *signerPrompter) SendPrompt(ctx context.Context, r Request) (string, error) {
+func (p *signerPrompter) SendPrompt(ctx context.Context, r Request, msgs []ThreadMessage) (string, error) {
 	a, ok, err := p.svc.Approver(ctx)
 	if err != nil || !ok {
 		return "", errors.New("no approver phone is enrolled")
@@ -702,7 +712,7 @@ func (p *signerPrompter) SendPrompt(ctx context.Context, r Request) (string, err
 	p.mu.Lock()
 	p.signers = append(p.signers, fmt.Sprintf("%s@%d:%s", r.ID, r.ApprovalCycles, a.KeyID))
 	p.mu.Unlock()
-	return p.fakePrompter.SendPrompt(ctx, r)
+	return p.fakePrompter.SendPrompt(ctx, r, msgs)
 }
 
 // Enrolling a phone, or revoking it, moves every parked request to a new

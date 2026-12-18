@@ -68,12 +68,12 @@ func TestPruneRetention(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	req := `INSERT INTO peer_requests (id, sender, target, text, state, deadline_at, parent_id, reason, created_at, updated_at)
-		VALUES (?, 'a', 'b', 't', ?, ?, ?, ?, ?, ?)`
-	exec(req, "parent", "done", nil, nil, nil, old, old)
-	exec(req, "child", "failed", nil, "parent", "timeout", old, old)
-	exec(req, "fresh", "done", nil, nil, nil, recent, recent)
-	exec(req, "open", "waiting", recent, nil, nil, old, old)
+	req := `INSERT INTO peer_requests (id, sender, target, text, state, deadline_at, closes_at, parent_id, reason, created_at, updated_at)
+		VALUES (?, 'a', 'b', 't', ?, ?, ?, ?, ?, ?, ?)`
+	exec(req, "parent", "closed", nil, nil, nil, nil, old, old)
+	exec(req, "child", "cancelled", nil, nil, "parent", "timeout", old, old)
+	exec(req, "fresh", "closed", nil, nil, nil, nil, recent, recent)
+	exec(req, "open", "waiting", recent, recent, nil, nil, old, old)
 	msg := `INSERT INTO peer_messages (id, kind, request_id, sender, target, phase, created_at) VALUES (?, ?, ?, 'a', 'b', ?, ?)`
 	exec(msg, "m-parent", "result", "parent", nil, old)
 	exec(msg, "m-open", "result", "open", nil, old)
@@ -83,7 +83,7 @@ func TestPruneRetention(t *testing.T) {
 	exec(out, "o-old", now.Add(-OutcomeRetention-time.Hour).UnixMilli())
 	exec(out, "o-new", recent)
 
-	st, err := s.Prune(ctx, now, []string{"done", "failed", "denied", "expired", "cancelled"})
+	st, err := s.Prune(ctx, now, []string{"closed", "expired", "cancelled"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,15 +161,23 @@ func TestOpenAppliesSteps(t *testing.T) {
 		t.Fatalf("schema_steps %q %v %v, want %s", got, ok, err, want)
 	}
 	parent, err := s.Queries().GetPeerRequest(ctx, "parent")
-	if err != nil || parent.Text != "p" || !parent.ParkGrantable || parent.GrantedRound == nil || *parent.GrantedRound != 1 || parent.DeadlineAt != nil || parent.DecidedRound != nil {
+	if err != nil || parent.Text != "p" || parent.State != "closed" || !parent.ParkGrantable || parent.GrantedRound == nil || *parent.GrantedRound != 1 || parent.GrantedScope == nil || *parent.GrantedScope != "thread" || parent.DeadlineAt != nil || parent.ClosesAt != nil || parent.DecidedRound != nil {
 		t.Fatalf("parent after rebuild: %+v %v", parent, err)
+	}
+	parentMsgs, err := s.Queries().ListThreadMessages(ctx, "parent")
+	if err != nil || len(parentMsgs) != 2 || parentMsgs[0].Side != "starter" || parentMsgs[0].Text != "p" || parentMsgs[1].Side != "target" || parentMsgs[1].TurnOutcome == nil || *parentMsgs[1].TurnOutcome != "done" {
+		t.Fatalf("parent thread messages after backfill: %+v %v", parentMsgs, err)
 	}
 	if _, ok, err := s.Meta(ctx, "hemma_applied_decisions"); err != nil || ok {
 		t.Fatalf("hemma_applied_decisions remained after migration: ok=%v err=%v", ok, err)
 	}
 	child, err := s.Queries().GetPeerRequest(ctx, "child")
-	if err != nil || child.ParentID == nil || *child.ParentID != "parent" || child.DeadlineAt == nil || *child.DeadlineAt != 9999999999999 {
+	if err != nil || child.ParentID == nil || *child.ParentID != "parent" || child.DeadlineAt == nil || *child.DeadlineAt != 9999999999999 || child.ClosesAt == nil {
 		t.Fatalf("child after rebuild: %+v %v", child, err)
+	}
+	childMsgs, err := s.Queries().ListThreadMessages(ctx, "child")
+	if err != nil || len(childMsgs) != 1 || childMsgs[0].Side != "starter" || childMsgs[0].Text != "c" {
+		t.Fatalf("child thread messages after backfill: %+v %v", childMsgs, err)
 	}
 	// Self-referencing FK survives the table rebuild and foreign_keys is back ON.
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM peer_requests WHERE id = 'parent'`); err == nil {

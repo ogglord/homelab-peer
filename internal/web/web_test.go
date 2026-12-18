@@ -162,11 +162,11 @@ func (f *fixture) seed() {
 		f.t.Fatalf("requests: %v %v", waiting, err)
 	}
 	at := waiting[0].Attempt
-	_, token, err := f.svc.Claim(ctx, ha, "req-1", at, "ha-1")
+	co, err := f.svc.Claim(ctx, ha, "req-1", at, "ha-1", false)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if _, err := f.svc.Park(ctx, ha, peer.ParkIn{ID: "req-1", Instance: "ha-1", Token: token, Attempt: at + 1, Tool: "Bash", Step: "ha addons restart <mqtt>"}); err != nil {
+	if _, err := f.svc.Park(ctx, ha, peer.ParkIn{ID: "req-1", Instance: "ha-1", Token: co.RunToken, Attempt: at + 1, Tool: "Bash", Step: "ha addons restart <mqtt>"}); err != nil {
 		f.t.Fatal(err)
 	}
 }

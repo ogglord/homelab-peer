@@ -204,11 +204,11 @@ func TestRunRequestEndsDone(t *testing.T) {
 	}
 	got := r.lastJSON(t, r.out)
 	req := got["request"].(map[string]any)
-	if got["success"] != true || req["state"] != "done" || req["summary"] != "listed 3 add-ons" || req["text"] != "list your add-ons" {
+	if got["success"] != true || req["state"] != "idle" || req["last_turn_outcome"] != "done" || req["summary"] != "listed 3 add-ons" || req["text"] != "list your add-ons" {
 		t.Fatalf("outcome %v", got)
 	}
 
-	if w := peerCmd("", "--json", "--hub", h.lab.URL(), "wait", "--timeout", "1s", "req-f1"); w.code != 0 || w.lastJSON(t, w.out)["request"].(map[string]any)["state"] != "done" {
+	if w := peerCmd("", "--json", "--hub", h.lab.URL(), "wait", "--timeout", "1s", "req-f1"); w.code != 0 || w.lastJSON(t, w.out)["request"].(map[string]any)["state"] != "idle" {
 		t.Fatalf("wait: %+v", w)
 	}
 
@@ -271,11 +271,11 @@ func TestRunOneAtATime(t *testing.T) {
 		if a == peer.ReqRunning && b == peer.ReqRunning {
 			t.Fatal("both requests running at once")
 		}
-		return a.Terminal() && b.Terminal()
+		return a == peer.ReqIdle && b == peer.ReqIdle
 	})
 	a, b := h.hub.Get("req-a"), h.hub.Get("req-b")
-	if a.State != peer.ReqDone || b.State != peer.ReqDone {
-		t.Fatalf("states %s %s", a.State, b.State)
+	if a.State != peer.ReqIdle || a.LastTurnOutcome != peer.TurnDone || b.State != peer.ReqIdle || b.LastTurnOutcome != peer.TurnDone {
+		t.Fatalf("states %s(%s) %s(%s)", a.State, a.LastTurnOutcome, b.State, b.LastTurnOutcome)
 	}
 	if b.ClaimedAt.Before(a.UpdatedAt) {
 		t.Fatalf("second claimed at %s, before the first finished at %s", b.ClaimedAt, a.UpdatedAt)
@@ -312,8 +312,8 @@ func TestRunCancelledByHello(t *testing.T) {
 	if rec := h.seen(t); !slices.Contains(rec.Signals, "interrupt") {
 		t.Errorf("the run got no SIGINT: %+v", rec.Signals)
 	}
-	if got := h.hub.Get("req-c"); got.State != peer.ReqFailed || got.Reason != peer.FailTimeout {
-		t.Fatalf("request %s %s", got.State, got.Reason)
+	if got := h.hub.Get("req-c"); got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnFailed || got.Reason != peer.FailTimeout {
+		t.Fatalf("request %s outcome %s %s", got.State, got.LastTurnOutcome, got.Reason)
 	}
 }
 
@@ -342,9 +342,9 @@ func TestRunGateUnverifiedNeverClaims(t *testing.T) {
 	h.eventually(t, "the canary verdict", func() bool { return strings.Contains(h.logs.String(), "gate unverified") })
 	h.eventually(t, "a hello reporting it", func() bool { return strings.Contains(string(h.ha.LastHello()), `"gate_unverified":true`) })
 	h.hub.Request(homelabCaller, "req-g", "homeassistant", "list your add-ons")
-	h.eventually(t, "the request to fail", func() bool { return h.state("req-g").Terminal() })
-	if got := h.hub.Get("req-g"); got.State != peer.ReqFailed || got.Reason != peer.FailGateUnverified {
-		t.Fatalf("request %s %s", got.State, got.Reason)
+	h.eventually(t, "the request to fail", func() bool { return h.state("req-g") == peer.ReqIdle })
+	if got := h.hub.Get("req-g"); got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnFailed || got.Reason != peer.FailGateUnverified {
+		t.Fatalf("request %s outcome %s %s", got.State, got.LastTurnOutcome, got.Reason)
 	}
 	if n := h.ha.Calls("POST /api/peer/claim"); n != 0 {
 		t.Fatalf("%d claims with the gate unverified", n)
@@ -378,11 +378,11 @@ func TestRunApprovedReRun(t *testing.T) {
 		t.Fatalf("state %s with the listener offline", s)
 	}
 	h.ha.Up()
-	h.eventually(t, "the re-run to finish", func() bool { return h.state("req-ok").Terminal() })
+	h.eventually(t, "the re-run to finish", func() bool { return h.state("req-ok") == peer.ReqIdle })
 
 	got := h.hub.Get("req-ok")
-	if got.State != peer.ReqDone || got.Attempt != 2 || got.ApprovalCycles != 1 {
-		t.Fatalf("request %s attempt %d cycles %d", got.State, got.Attempt, got.ApprovalCycles)
+	if got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnDone || got.Attempt != 2 || got.ApprovalCycles != 1 {
+		t.Fatalf("request %s outcome %s attempt %d cycles %d", got.State, got.LastTurnOutcome, got.Attempt, got.ApprovalCycles)
 	}
 	// The re-run resumed the session at the parked step.
 	rec := h.seen(t)
@@ -406,11 +406,11 @@ func TestRunAllowedPipelineEndsDone(t *testing.T) {
 	h.hub.Request(homelabCaller, "req-pipe", "homeassistant", "list your add-ons")
 	h.eventually(t, "the request to end or park", func() bool {
 		s := h.state("req-pipe")
-		return s.Terminal() || s == peer.ReqParked
+		return s == peer.ReqIdle || s.Terminal() || s == peer.ReqParked
 	})
 	got := h.hub.Get("req-pipe")
-	if rec := h.seen(t); got.State != peer.ReqDone || got.ApprovalCycles != 0 || len(rec.Denied) != 0 || len(rec.Outputs) != 1 {
-		t.Fatalf("request %s cycles %d step %q, denied %q", got.State, got.ApprovalCycles, got.Step, rec.Denied)
+	if rec := h.seen(t); got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnDone || got.ApprovalCycles != 0 || len(rec.Denied) != 0 || len(rec.Outputs) != 1 {
+		t.Fatalf("request %s outcome %s cycles %d step %q, denied %q", got.State, got.LastTurnOutcome, got.ApprovalCycles, got.Step, rec.Denied)
 	}
 }
 
@@ -432,11 +432,11 @@ func TestRunApprovedCompoundStepEndsDone(t *testing.T) {
 	}
 	h.eventually(t, "the re-run to end or park", func() bool {
 		s := h.state("req-compound")
-		return s.Terminal() || (s == peer.ReqParked && h.hub.Get("req-compound").ApprovalCycles > 1)
+		return s == peer.ReqIdle || s.Terminal() || (s == peer.ReqParked && h.hub.Get("req-compound").ApprovalCycles > 1)
 	})
 	got := h.hub.Get("req-compound")
-	if rec := h.seen(t); got.State != peer.ReqDone || got.Attempt != 2 || got.ApprovalCycles != 1 || len(rec.Denied) != 0 || len(rec.Outputs) != 1 {
-		t.Fatalf("request %s attempt %d cycles %d, re-run denied %q", got.State, got.Attempt, got.ApprovalCycles, rec.Denied)
+	if rec := h.seen(t); got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnDone || got.Attempt != 2 || got.ApprovalCycles != 1 || len(rec.Denied) != 0 || len(rec.Outputs) != 1 {
+		t.Fatalf("request %s outcome %s attempt %d cycles %d, re-run denied %q", got.State, got.LastTurnOutcome, got.Attempt, got.ApprovalCycles, rec.Denied)
 	}
 }
 
@@ -459,9 +459,9 @@ func TestRunApprovedInParkWindow(t *testing.T) {
 	if strings.Contains(h.logs.String(), `msg="run parked"`) {
 		t.Fatalf("attempt 1 ended before the approval; the window was missed\n%s", h.logs.String())
 	}
-	h.eventually(t, "the approved re-run to finish", func() bool { return h.state("req-win").Terminal() })
-	if got := h.hub.Get("req-win"); got.State != peer.ReqDone || got.Attempt != 2 {
-		t.Fatalf("request %s %s attempt %d", got.State, got.Reason, got.Attempt)
+	h.eventually(t, "the approved re-run to finish", func() bool { return h.state("req-win") == peer.ReqIdle })
+	if got := h.hub.Get("req-win"); got.State != peer.ReqIdle || got.LastTurnOutcome != peer.TurnDone || got.Attempt != 2 {
+		t.Fatalf("request %s outcome %s %s attempt %d", got.State, got.LastTurnOutcome, got.Reason, got.Attempt)
 	}
 	if n := h.ha.Hellos(); n != hellos {
 		t.Fatalf("%d hellos during the window, want none (no reconnect)", n-hellos)

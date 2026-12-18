@@ -46,9 +46,9 @@ type Prompter struct {
 
 var _ peer.Prompter = (*Prompter)(nil)
 
-// SendPrompt posts the prompt for parked request r's current round, signed
+// SendPrompt posts the prompt for parked thread r's current round, signed
 // for by the enrolled phone, and returns Hemma's approval id.
-func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, error) {
+func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request, msgs []peer.ThreadMessage) (string, error) {
 	a, ok, err := p.Approvers.Approver(ctx)
 	if err != nil {
 		return "", err
@@ -56,6 +56,7 @@ func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, erro
 	if !ok {
 		return "", errNoApprover
 	}
+	offered := peer.WholeThreadOffered(r, msgs)
 	pr := hemma.Prompt{
 		Request: r.ID, Round: r.ApprovalCycles, Fingerprint: r.Fingerprint, Kind: string(r.ParkKind),
 		Host: r.Target, Sender: r.Sender,
@@ -64,13 +65,71 @@ func (p *Prompter) SendPrompt(ctx context.Context, r peer.Request) (string, erro
 		Reason:    peer.Bounded(r.ParkReason, maxReason),
 		ExpiresAt: r.DeadlineAt.Unix(),
 		Signer:    hemma.Signer{KeyID: a.KeyID, PublicKey: a.PublicKey, Name: a.Name},
+		Thread:    promptThread(msgs, offered),
 	}
-	if peer.WholeRequestOffered(r) {
-		// The text went out uncut (WholeRequestOffered bounds it), so the
-		// phone hashes what the hub hashes.
-		pr.Scopes = []string{hemma.ScopeStep, hemma.ScopeRequest}
+	if offered {
+		// All starter messages went out uncut (WholeThreadOffered bounds them),
+		// so the phone hashes what the hub hashes.
+		pr.Scopes = []string{hemma.ScopeStep, hemma.ScopeThread}
 	}
 	return p.Client.PostApproval(ctx, pr)
+}
+
+// promptThread selects at most hemma.MaxPromptThreadMessages messages for the
+// approval screen (docs/threads.md): when offered is true, every starter
+// message is included uncut plus as many of the most recent target messages as
+// fit; otherwise the last MaxPromptThreadMessages messages are included.
+// Target messages are always cut to hemma.MaxPromptTargetText UTF-16 units.
+func promptThread(msgs []peer.ThreadMessage, offered bool) []hemma.PromptMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+	selected := msgs
+	if len(selected) > hemma.MaxPromptThreadMessages {
+		if !offered {
+			selected = selected[len(selected)-hemma.MaxPromptThreadMessages:]
+		} else {
+			starters := 0
+			for _, m := range selected {
+				if m.Side == peer.SideStarter {
+					starters++
+				}
+			}
+			targetBudget := max(hemma.MaxPromptThreadMessages-starters, 0)
+			// Keep the newest targetBudget target messages plus every starter message.
+			keep := make([]bool, len(selected))
+			for i := len(selected) - 1; i >= 0; i-- {
+				if selected[i].Side == peer.SideStarter {
+					keep[i] = true
+				} else if targetBudget > 0 {
+					keep[i] = true
+					targetBudget--
+				}
+			}
+			var filtered []peer.ThreadMessage
+			for i, m := range selected {
+				if keep[i] {
+					filtered = append(filtered, m)
+				}
+			}
+			selected = filtered
+		}
+	}
+	out := make([]hemma.PromptMessage, 0, len(selected))
+	for _, m := range selected {
+		text := m.Text
+		if m.Side == peer.SideTarget {
+			text = cut16(text, hemma.MaxPromptTargetText)
+		} else if !offered {
+			text = cut16(text, hemma.MaxPromptText)
+		}
+		out = append(out, hemma.PromptMessage{
+			Seq:  m.Seq,
+			Side: string(m.Side),
+			Text: text,
+		})
+	}
+	return out
 }
 
 // Withdraw reports a prompted round whose request left parked without a

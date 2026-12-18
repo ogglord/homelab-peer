@@ -40,6 +40,8 @@ type Hello struct {
 	Version string `json:"version,omitempty"`
 	// Description is a short line on what this host is for.
 	Description string `json:"description,omitempty"`
+	// DataAddr is the optional tailnet IPv4 reported by the HA add-on's tailscaled.
+	DataAddr string `json:"data_addr,omitempty"`
 }
 
 // Identity is PeerIdentity: the caller as the hub sees it.
@@ -223,50 +225,102 @@ func (c *Client) Send(ctx context.Context, s Send) (SendResult, error) {
 	return r, c.doWith(ctx, http.MethodPost, "/peer/send", hdr, s, &r)
 }
 
-// Cancel cancels a non-terminal request sent by this host.
+// Cancel cancels a non-ended thread sent by this host.
 func (c *Client) Cancel(ctx context.Context, id string) (Request, error) {
 	var r Request
 	return r, c.do(ctx, http.MethodPost, "/peer/requests/"+url.PathEscape(id)+"/cancel", nil, &r)
 }
 
-type Request struct {
-	ID               string     `json:"id"`
-	Sender           string     `json:"sender"`
-	Target           string     `json:"target"`
-	Text             string     `json:"text"`
-	Repo             *string    `json:"repo,omitempty"`
-	State            string     `json:"state"`
-	Attempt          int64      `json:"attempt"`
-	Instance         *string    `json:"instance"`
-	ApprovalCycles   int64      `json:"approval_cycles"`
-	Tool             *string    `json:"tool"`
-	Step             *string    `json:"step"`
-	StepHash         *string    `json:"step_hash"`
-	Reason           *string    `json:"reason"`
-	Summary          *string    `json:"summary"`
-	ParentID         *string    `json:"parent_id"`
-	ParkKind         *string    `json:"park_kind"`
-	ParkReason       *string    `json:"park_reason"`
-	Fingerprint      *string    `json:"fingerprint"`
-	PromptID         *string    `json:"prompt_id"`
-	SpentUSD         float64    `json:"spent_usd"`
-	UsedSeconds      int64      `json:"used_seconds"`
-	AllowanceUSD     float64    `json:"allowance_usd"`
-	AllowanceSeconds int64      `json:"allowance_seconds"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	DeliveredAt      *time.Time `json:"delivered_at"`
-	ClaimedAt        *time.Time `json:"claimed_at"`
-	ExpiresAt        *time.Time `json:"expires_at"`
-	NotifiedAt       *time.Time `json:"notified_at"`
-	Granted          bool       `json:"granted"`                    // whole request approved
-	RequireApproval  bool       `json:"require_approval,omitempty"` // parks every non-allow-listed call
+// Close closes an open thread sent by this host.
+func (c *Client) Close(ctx context.Context, id string) (Request, error) {
+	var r Request
+	return r, c.do(ctx, http.MethodPost, "/peer/threads/"+url.PathEscape(id)+"/close", nil, &r)
 }
 
-// Request states the client acts on (PeerRequestState).
+// ReplyResult is the hub's answer to posting a starter message in a thread.
+type ReplyResult struct {
+	Request Request       `json:"request"`
+	Message ThreadMessage `json:"message"`
+}
+
+// Reply appends a starter message to open thread id.
+func (c *Client) Reply(ctx context.Context, id, text string) (ReplyResult, error) {
+	var out ReplyResult
+	var hdr http.Header
+	if c.RunToken != "" {
+		hdr = http.Header{"X-Peer-Run-Token": {c.RunToken}}
+	}
+	return out, c.doWith(ctx, http.MethodPost, "/peer/threads/"+url.PathEscape(id)+"/messages", hdr, map[string]string{"text": text}, &out)
+}
+
+// MarkThreadRead marks delivered starter messages of running thread ref as read.
+func (c *Client) MarkThreadRead(ctx context.Context, ref RunRef) error {
+	return c.do(ctx, http.MethodPost, "/peer/threads/"+url.PathEscape(ref.RequestID)+"/read", map[string]any{
+		"attempt":   ref.Attempt,
+		"instance":  ref.Instance,
+		"run_token": ref.Token,
+	}, nil)
+}
+
+// ThreadMessage is one message in a thread's conversation.
+type ThreadMessage struct {
+	Seq         int64      `json:"seq"`
+	Side        string     `json:"side"` // "starter" or "target"
+	Text        string     `json:"text"`
+	TurnOutcome *string    `json:"turn_outcome,omitempty"`
+	TurnReason  *string    `json:"turn_reason,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	DeliveredAt *time.Time `json:"delivered_at,omitempty"`
+	ReadAt      *time.Time `json:"read_at,omitempty"`
+}
+
+type Request struct {
+	ID               string          `json:"id"`
+	Sender           string          `json:"sender"`
+	Target           string          `json:"target"`
+	Text             string          `json:"text"`
+	Repo             *string         `json:"repo,omitempty"`
+	State            string          `json:"state"`
+	Attempt          int64           `json:"attempt"`
+	Turn             int64           `json:"turn"`
+	Instance         *string         `json:"instance"`
+	ApprovalCycles   int64           `json:"approval_cycles"`
+	Tool             *string         `json:"tool"`
+	Step             *string         `json:"step"`
+	StepHash         *string         `json:"step_hash"`
+	Reason           *string         `json:"reason"`
+	Summary          *string         `json:"summary"`
+	LastTurnOutcome  *string         `json:"last_turn_outcome,omitempty"`
+	ClosedReason     *string         `json:"closed_reason,omitempty"`
+	ParentID         *string         `json:"parent_id"`
+	ParkKind         *string         `json:"park_kind"`
+	ParkReason       *string         `json:"park_reason"`
+	Fingerprint      *string         `json:"fingerprint"`
+	PromptID         *string         `json:"prompt_id"`
+	SpentUSD         float64         `json:"spent_usd"`
+	UsedSeconds      int64           `json:"used_seconds"`
+	AllowanceUSD     float64         `json:"allowance_usd"`
+	AllowanceSeconds int64           `json:"allowance_seconds"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+	DeliveredAt      *time.Time      `json:"delivered_at"`
+	ClaimedAt        *time.Time      `json:"claimed_at"`
+	ExpiresAt        *time.Time      `json:"expires_at"`
+	ClosesAt         *time.Time      `json:"closes_at,omitempty"`
+	NotifiedAt       *time.Time      `json:"notified_at"`
+	Granted          bool            `json:"granted"`                    // whole thread approved
+	GrantedScope     *string         `json:"granted_scope,omitempty"`    // "thread"
+	RequireApproval  bool            `json:"require_approval,omitempty"` // parks every non-allow-listed call
+	MessageCount     int             `json:"message_count,omitempty"`
+	Messages         []ThreadMessage `json:"messages,omitempty"`
+}
+
+// Thread states and turn outcomes the client acts on.
 const (
 	StateApproved  = "approved"
 	StateParked    = "parked"
+	StateIdle      = "idle"
+	StateClosed    = "closed"
 	StateDone      = "done"
 	StateFailed    = "failed"
 	StateDenied    = "denied"
@@ -274,19 +328,23 @@ const (
 	StateCancelled = "cancelled"
 )
 
-// Terminal reports whether the request has ended: done, failed, denied,
-// expired or cancelled.
+// Terminal reports whether the thread has ended: closed, expired or cancelled.
 func (r Request) Terminal() bool {
 	switch r.State {
-	case StateDone, StateFailed, StateDenied, StateExpired, StateCancelled:
+	case StateClosed, StateExpired, StateCancelled:
 		return true
 	}
 	return false
 }
 
-// RequestFrame is a pushed request (`event: request`). It
-// has no sequence and may arrive more than once; claiming it with its
-// Attempt is what starts at most one run.
+// TurnEnded reports whether the current turn is no longer active (idle or ended).
+func (r Request) TurnEnded() bool {
+	return r.State == StateIdle || r.Terminal()
+}
+
+// RequestFrame is a pushed turn (`event: request`). It has no sequence and may
+// arrive more than once; claiming it with its Attempt is what starts at most
+// one run. Step authorization is returned explicitly by Claim, never here.
 type RequestFrame struct {
 	ID             string    `json:"id"`
 	Sender         string    `json:"sender"`
@@ -295,29 +353,41 @@ type RequestFrame struct {
 	Repo           *string   `json:"repo,omitempty"`
 	State          string    `json:"state"`
 	Attempt        int64     `json:"attempt"`
+	Turn           int64     `json:"turn"`
 	ApprovalCycles int64     `json:"approval_cycles"`
-	StepHash       *string   `json:"step_hash"`
 	ParentID       *string   `json:"parent_id"`
 	CreatedAt      time.Time `json:"created_at"`
 	ExpiresAt      time.Time `json:"expires_at"`
 }
 
+// ClaimThread holds the thread messages handed to the listener on claim.
+type ClaimThread struct {
+	NewMessages []ThreadMessage `json:"new_messages,omitempty"`
+	History     []ThreadMessage `json:"history,omitempty"`
+}
+
 type ClaimResult struct {
 	Request  Request `json:"request"`
 	RunToken string  `json:"run_token"`
-	// RemainingUSD and RemainingSeconds are the request's allowance left:
+	// RemainingUSD and RemainingSeconds are the thread's allowance left:
 	// the run's budget and deadline.
-	RemainingUSD     float64 `json:"remaining_usd"`
-	RemainingSeconds int64   `json:"remaining_seconds"`
+	RemainingUSD     float64     `json:"remaining_usd"`
+	RemainingSeconds int64       `json:"remaining_seconds"`
+	ApprovedStepHash string      `json:"approved_step_hash,omitempty"`
+	ApprovedStepText string      `json:"approved_step_text,omitempty"`
+	LimitApproved    bool        `json:"limit_approved,omitempty"`
+	DeniedReason     string      `json:"denied_reason,omitempty"`
+	DeniedStep       string      `json:"denied_step,omitempty"`
+	Thread           ClaimThread `json:"thread"`
 }
 
-// Claim starts a run of a pushed request at the frame's attempt for this
-// listener instance and returns its run token (409 busy, not_claimable or
-// superseded when it cannot).
-func (c *Client) Claim(ctx context.Context, requestID string, attempt int64, instance string) (ClaimResult, error) {
+// Claim starts a run of a pushed turn at the frame's attempt for this
+// listener instance and returns its run token, explicit step/limit
+// authorization, and thread messages (history only when !hasSession).
+func (c *Client) Claim(ctx context.Context, requestID string, attempt int64, instance string, hasSession bool) (ClaimResult, error) {
 	var r ClaimResult
 	return r, c.do(ctx, http.MethodPost, "/peer/claim", map[string]any{
-		"request_id": requestID, "attempt": attempt, "instance": instance,
+		"request_id": requestID, "attempt": attempt, "instance": instance, "has_session": hasSession,
 	}, &r)
 }
 
@@ -399,6 +469,7 @@ type HostInfo struct {
 	VersionState string    `json:"version_state,omitempty"`
 	Gate         string    `json:"gate"`
 	Description  string    `json:"description,omitempty"`
+	DataAddr     string    `json:"data_addr,omitempty"`
 }
 
 // Hosts returns every host known to the hub and its live listener state.

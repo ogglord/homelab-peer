@@ -78,9 +78,15 @@ func New(t testing.TB) *Hub {
 	return h
 }
 
-// Decide signs and applies an operator decision on parked request r using
+// Decide signs and applies an operator decision on parked thread r using
 // the hub's enrolled test phone.
 func (h *Hub) Decide(r peer.Request, approve bool, scope string) (peer.Request, error) {
+	return h.DecideWithComment(r, approve, scope, "")
+}
+
+// DecideWithComment signs and applies an operator decision (with an optional
+// unsigned comment on deny) on parked thread r using the hub's enrolled test phone.
+func (h *Hub) DecideWithComment(r peer.Request, approve bool, scope, comment string) (peer.Request, error) {
 	h.t.Helper()
 	verb := hemma.DecisionDeny
 	if approve {
@@ -88,9 +94,20 @@ func (h *Hub) Decide(r peer.Request, approve bool, scope string) (peer.Request, 
 	}
 	exp := time.Now().Add(time.Minute).Unix()
 	text := hemma.SignedText(r.ID, r.ApprovalCycles, r.Fingerprint, verb, exp)
-	if scope == hemma.ScopeRequest {
-		content := hemma.RequestContentHash(r.ID, r.Sender, r.Target, r.Text)
-		text = hemma.SignedTextRequest(r.ID, r.ApprovalCycles, r.Fingerprint, content, exp)
+	if approve && scope == hemma.ScopeThread {
+		msgs, err := h.Service().ThreadMessagesForPage(context.Background(), r.ID)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		hm := make([]hemma.ThreadMsg, 0, len(msgs))
+		for _, m := range msgs {
+			if r.ParkedSeq > 0 && m.Seq > r.ParkedSeq {
+				continue
+			}
+			hm = append(hm, hemma.ThreadMsg{Seq: m.Seq, Side: string(m.Side), Text: m.Text})
+		}
+		content := hemma.ThreadContentHash(r.ID, r.Sender, r.Target, hm)
+		text = hemma.SignedTextThread(r.ID, r.ApprovalCycles, r.Fingerprint, content, exp)
 	}
 	sum := sha256.Sum256([]byte(text))
 	sig, err := ecdsa.SignASN1(rand.Reader, testPhoneKey, sum[:])
@@ -99,7 +116,7 @@ func (h *Hub) Decide(r peer.Request, approve bool, scope string) (peer.Request, 
 	}
 	return h.Service().ApplyDecision(context.Background(), hemma.Decision{
 		Request: r.ID, Round: r.ApprovalCycles, Fingerprint: r.Fingerprint,
-		Decision: verb, Scope: scope, ExpiresAt: exp,
+		Decision: verb, Scope: scope, Comment: comment, ExpiresAt: exp,
 		KeyID: testPhoneKeyID, Signature: base64.RawURLEncoding.EncodeToString(sig),
 	})
 }

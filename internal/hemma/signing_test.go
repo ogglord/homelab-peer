@@ -119,54 +119,80 @@ func TestDecodeB64URLIsStrict(t *testing.T) {
 	}
 }
 
-// fixtureV2 is testdata/approval-signing-v2.json (Hemma's
-// fixtures/approval-signing-v2.json): a whole-request approval.
-type fixtureV2 struct {
+// fixtureV2Thread is testdata/approval-signing-v2-thread.json (Hemma's
+// fixtures/approval-signing-v2-thread.json): a whole-thread approval.
+type fixtureV2Thread struct {
 	fixture
-	Scope   string `json:"scope"`
-	Sender  string `json:"sender"`
-	Host    string `json:"host"`
-	Text    string `json:"text"`
-	Content string `json:"content"`
+	Scope   string      `json:"scope"`
+	Sender  string      `json:"sender"`
+	Host    string      `json:"host"`
+	Thread  []ThreadMsg `json:"thread"`
+	Content string      `json:"content"`
 }
 
-func loadFixtureV2(t *testing.T) (fixtureV2, string) {
+func loadFixtureV2Thread(t *testing.T) (fixtureV2Thread, string) {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "approval-signing-v2.json"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "approval-signing-v2-thread.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var f fixtureV2
+	var f fixtureV2Thread
 	if err := json.Unmarshal(raw, &f); err != nil {
 		t.Fatal(err)
 	}
-	txt, err := os.ReadFile(filepath.Join("testdata", "approval-signing-v2.txt"))
+	txt, err := os.ReadFile(filepath.Join("testdata", "approval-signing-v2-thread.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return f, string(txt)
 }
 
-func TestFixtureV2(t *testing.T) {
+func TestFixtureV2Thread(t *testing.T) {
 	t.Parallel()
-	f, txt := loadFixtureV2(t)
-	if f.Scope != ScopeRequest || f.Decision != DecisionApprove {
+	f, txt := loadFixtureV2Thread(t)
+	if f.Scope != ScopeThread || f.Decision != DecisionApprove {
 		t.Fatalf("fixture scope %q decision %q", f.Scope, f.Decision)
 	}
-	contentTxt, err := os.ReadFile(filepath.Join("testdata", "approval-content-v1.txt"))
+	contentTxt, err := os.ReadFile(filepath.Join("testdata", "approval-content-thread-v1.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.Text, "\n") || !strings.ContainsRune(f.Text, 'å') {
-		t.Fatal("the fixture's text should carry a newline and a non-ASCII letter")
+	var starterCount, targetCount int
+	var hasNewline, hasNonASCII bool
+	for _, m := range f.Thread {
+		switch m.Side {
+		case "starter":
+			starterCount++
+			if strings.Contains(m.Text, "\n") {
+				hasNewline = true
+			}
+			if strings.ContainsRune(m.Text, 'å') {
+				hasNonASCII = true
+			}
+		case "target":
+			targetCount++
+		}
 	}
-	if got := RequestContentText(f.Request, f.Sender, f.Host, f.Text); got != string(contentTxt) {
+	if starterCount != 3 || targetCount != 2 || !hasNewline || !hasNonASCII {
+		t.Fatalf("fixture shape: starters=%d targets=%d newline=%v nonASCII=%v", starterCount, targetCount, hasNewline, hasNonASCII)
+	}
+	if got := ThreadContentText(f.Request, f.Sender, f.Host, f.Thread); got != string(contentTxt) {
 		t.Fatalf("content text\n%q\nwant\n%q", got, contentTxt)
 	}
-	if got := RequestContentHash(f.Request, f.Sender, f.Host, f.Text); got != f.Content {
+	if got := ThreadContentHash(f.Request, f.Sender, f.Host, f.Thread); got != f.Content {
 		t.Fatalf("content hash %s, want %s", got, f.Content)
 	}
-	if got := SignedTextRequest(f.Request, f.Round, f.Step, f.Content, f.Expires); got != txt {
+	// Changing or dropping target messages must not change the hash.
+	mutated := append([]ThreadMsg(nil), f.Thread...)
+	for i := range mutated {
+		if mutated[i].Side == "target" {
+			mutated[i].Text = "completely different target reply"
+		}
+	}
+	if got := ThreadContentHash(f.Request, f.Sender, f.Host, mutated); got != f.Content {
+		t.Fatalf("target message mutated content hash: got %s, want %s", got, f.Content)
+	}
+	if got := SignedTextThread(f.Request, f.Round, f.Step, f.Content, f.Expires); got != txt {
 		t.Fatalf("signed text\n%q\nwant\n%q", got, txt)
 	}
 	if err := CheckPublicKey(f.PublicKey, f.KeyID); err != nil {
@@ -207,19 +233,19 @@ func TestCheckPublicKey(t *testing.T) {
 	}
 }
 
-// A step signature never verifies as a whole-request one, nor the reverse,
-// and a whole-request signature binds the content hash.
+// A step signature never verifies as a whole-thread one, nor the reverse,
+// and a whole-thread signature binds the content hash.
 func TestV2AndV1SignaturesDoNotCross(t *testing.T) {
 	t.Parallel()
 	v1, v1txt := loadFixture(t)
-	f, _ := loadFixtureV2(t)
+	f, _ := loadFixtureV2Thread(t)
 	other := strings.Repeat("0", 64)
 	cases := map[string]struct{ key, text, sig string }{
 		"v2 signature as a v1 approve":   {f.PublicKey, SignedText(f.Request, f.Round, f.Step, DecisionApprove, f.Expires), f.Signature},
-		"v2 signature on other content":  {f.PublicKey, SignedTextRequest(f.Request, f.Round, f.Step, other, f.Expires), f.Signature},
-		"v2 signature on another round":  {f.PublicKey, SignedTextRequest(f.Request, f.Round+1, f.Step, f.Content, f.Expires), f.Signature},
-		"v2 signature on another expiry": {f.PublicKey, SignedTextRequest(f.Request, f.Round, f.Step, f.Content, f.Expires+1), f.Signature},
-		"v1 signature as a v2 approve":   {v1.PublicKey, SignedTextRequest(v1.Request, v1.Round, v1.Step, f.Content, v1.Expires), v1.Signature},
+		"v2 signature on other content":  {f.PublicKey, SignedTextThread(f.Request, f.Round, f.Step, other, f.Expires), f.Signature},
+		"v2 signature on another round":  {f.PublicKey, SignedTextThread(f.Request, f.Round+1, f.Step, f.Content, f.Expires), f.Signature},
+		"v2 signature on another expiry": {f.PublicKey, SignedTextThread(f.Request, f.Round, f.Step, f.Content, f.Expires+1), f.Signature},
+		"v1 signature as a v2 approve":   {v1.PublicKey, SignedTextThread(v1.Request, v1.Round, v1.Step, f.Content, v1.Expires), v1.Signature},
 	}
 	for name, c := range cases {
 		if err := Verify(c.key, c.text, c.sig); err == nil {
@@ -228,5 +254,26 @@ func TestV2AndV1SignaturesDoNotCross(t *testing.T) {
 	}
 	if Verify(v1.PublicKey, v1txt, v1.Signature) != nil {
 		t.Fatal("the v1 fixture no longer verifies")
+	}
+}
+
+func TestSanitizeDenyComment(t *testing.T) {
+	t.Parallel()
+	if got := SanitizeDenyComment("  Använd staging (åäö)  "); got != "Använd staging (åäö)" {
+		t.Fatalf("trim: got %q", got)
+	}
+	if got := SanitizeDenyComment("ok\x1b[31m\u202e\n\tnext"); got != "ok[31m\n\tnext" {
+		t.Fatalf("control/bidi strip: got %q", got)
+	}
+	if got := SanitizeDenyComment("   "); got != "" {
+		t.Fatalf("whitespace only: got %q", got)
+	}
+	if got := SanitizeDenyComment("bad\xffutf8"); got != "" {
+		t.Fatalf("invalid utf8: got %q", got)
+	}
+	long := strings.Repeat("a", MaxDenyComment+50)
+	got := SanitizeDenyComment(long)
+	if len(got) != MaxDenyComment-1+len("…") || !strings.HasSuffix(got, "…") {
+		t.Fatalf("overlong: len=%d suffix=%v", len(got), strings.HasSuffix(got, "…"))
 	}
 }

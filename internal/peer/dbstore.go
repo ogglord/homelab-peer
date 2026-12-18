@@ -132,7 +132,7 @@ func (d dbStore) RequestMessagesAfter(ctx context.Context, requestID string, aft
 	return messagesFrom(rows), err
 }
 
-// ── requests ────────────────────────────────────────────────────────────
+// ── threads & messages ──────────────────────────────────────────────────
 
 func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Request, error) {
 	var prev *Outcome
@@ -160,8 +160,13 @@ func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Reque
 		now := r.CreatedAt.UnixMilli()
 		if err := q.InsertPeerRequest(ctx, store.InsertPeerRequestParams{
 			ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
-			State: string(r.State), DeadlineAt: msp(r.DeadlineAt), ParentID: optional(r.ParentID),
-			RequireApproval: r.RequireApproval, CreatedAt: now, UpdatedAt: now,
+			State: string(r.State), DeadlineAt: msp(r.DeadlineAt), ClosesAt: msp(r.ClosesAt),
+			ParentID: optional(r.ParentID), RequireApproval: r.RequireApproval, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		if err := insertThreadMessageTx(ctx, q, ThreadMessage{
+			ThreadID: r.ID, Seq: 1, Side: SideStarter, Text: r.Text, CreatedAt: r.CreatedAt,
 		}); err != nil {
 			return err
 		}
@@ -171,6 +176,73 @@ func (d dbStore) CreateRequest(ctx context.Context, r Request) (*Outcome, *Reque
 		})
 	})
 	return prev, existing, err
+}
+
+func insertThreadMessageTx(ctx context.Context, q *store.Queries, m ThreadMessage) error {
+	return q.InsertThreadMessage(ctx, store.InsertThreadMessageParams{
+		ThreadID:    m.ThreadID,
+		Seq:         m.Seq,
+		Side:        string(m.Side),
+		Text:        m.Text,
+		TurnOutcome: optional(string(m.TurnOutcome)),
+		TurnReason:  optional(string(m.TurnReason)),
+		CreatedAt:   m.CreatedAt.UnixMilli(),
+		DeliveredAt: msp(m.DeliveredAt),
+		ReadAt:      msp(m.ReadAt),
+	})
+}
+
+func (d dbStore) ThreadMessages(ctx context.Context, threadID string) ([]ThreadMessage, error) {
+	return listThreadMessagesTx(ctx, d.s.Queries(), threadID)
+}
+
+func (d dbStore) ThreadMessagesUpTo(ctx context.Context, threadID string, maxSeq int64) ([]ThreadMessage, error) {
+	return listThreadMessagesUpToTx(ctx, d.s.Queries(), threadID, maxSeq)
+}
+
+func listThreadMessagesTx(ctx context.Context, q *store.Queries, threadID string) ([]ThreadMessage, error) {
+	rows, err := q.ListThreadMessages(ctx, threadID)
+	return threadMessagesFrom(rows), err
+}
+
+func listThreadMessagesUpToTx(ctx context.Context, q *store.Queries, threadID string, maxSeq int64) ([]ThreadMessage, error) {
+	if maxSeq <= 0 {
+		return listThreadMessagesTx(ctx, q, threadID)
+	}
+	rows, err := q.ListThreadMessagesUpTo(ctx, store.ListThreadMessagesUpToParams{
+		ThreadID: threadID, MaxSeq: maxSeq,
+	})
+	return threadMessagesFrom(rows), err
+}
+
+func listUndeliveredStarterTx(ctx context.Context, q *store.Queries, threadID string) ([]ThreadMessage, error) {
+	rows, err := q.ListUndeliveredStarterMessages(ctx, threadID)
+	return threadMessagesFrom(rows), err
+}
+
+func (d dbStore) MarkStarterRead(ctx context.Context, threadID string, now time.Time) (int64, error) {
+	return d.s.Queries().MarkStarterMessagesRead(ctx, store.MarkStarterMessagesReadParams{
+		Now: msp(now), ThreadID: threadID,
+	})
+}
+
+func (d dbStore) MarkTargetRead(ctx context.Context, threadID string, now time.Time) (int64, error) {
+	return d.s.Queries().MarkTargetMessagesRead(ctx, store.MarkTargetMessagesReadParams{
+		Now: msp(now), ThreadID: threadID,
+	})
+}
+
+func (d dbStore) CountThreadMessages(ctx context.Context, ids []string) (map[string]int, error) {
+	b, _ := json.Marshal(ids)
+	rows, err := d.s.Queries().CountThreadMessagesByIDs(ctx, string(b))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int, len(rows))
+	for _, r := range rows {
+		out[r.ThreadID] = int(r.Cnt)
+	}
+	return out, nil
 }
 
 func (d dbStore) Request(ctx context.Context, id string) (Request, bool, error) {
@@ -226,15 +298,16 @@ func requeueRowsTx(ctx context.Context, q *store.Queries, from []RequestState, t
 func claimRowTx(ctx context.Context, q *store.Queries, from []RequestState, c ClaimSpec, deadline time.Time) (bool, error) {
 	n, err := q.ClaimPeerRequest(ctx, store.ClaimPeerRequestParams{
 		Instance: &c.Instance, TokenHash: &c.TokenHash, Now: msp(c.Now), DeadlineAt: msp(deadline),
-		ID: c.ID, Target: c.Host, Attempt: c.Attempt, FromStates: statesJSON(from),
+		HasSession: c.HasSession, ID: c.ID, Target: c.Host, Attempt: c.Attempt, FromStates: statesJSON(from),
 	})
 	return n == 1, err
 }
 
-func parkRowTx(ctx context.Context, q *store.Queries, from []RequestState, p ParkSpec, fingerprint string) (bool, error) {
+func parkRowTx(ctx context.Context, q *store.Queries, from []RequestState, p ParkSpec, fingerprint string, parkedSeq int64) (bool, error) {
 	params := store.ParkPeerRequestParams{
 		ParkKind: optional(string(p.Kind)), ParkReason: optional(p.Reason), ParkGrantable: p.Grantable,
-		SpentUsd: p.SpentUSD, UsedSeconds: p.UsedSeconds, DeadlineAt: msp(p.DeadlineAt), Now: p.Now.UnixMilli(),
+		ParkedSeq: &parkedSeq,
+		SpentUsd:  p.SpentUSD, UsedSeconds: p.UsedSeconds, DeadlineAt: msp(p.DeadlineAt), Now: p.Now.UnixMilli(),
 		ID: p.ID, FromStates: statesJSON(from), Attempt: p.Attempt, Instance: &p.Instance, TokenHash: &p.TokenHash,
 		Fingerprint: optional(fingerprint),
 	}
@@ -274,28 +347,79 @@ func recordDecisionTx(ctx context.Context, q *store.Queries, id string, round in
 	})
 }
 
-// finishRowTx is the only writer of ended states: the compare-and-set and,
-// when it holds, the request's result message for its sender, in the
-// caller's transaction.
-func finishRowTx(ctx context.Context, q *store.Queries, from []RequestState, f FinishSpec) (bool, Request, *Message, error) {
-	if !f.To.Terminal() {
-		return false, Request{}, nil, errors.New("peer: finish to a non-ended state")
+// endTurnRowTx ends the current turn of an open thread in the caller's
+// transaction: determines the next state (closed for a child thread, waiting
+// if undelivered starter messages arrived while working, else idle), appends
+// the target message to peer_thread_messages, and writes a result notification
+// in peer_messages.
+func endTurnRowTx(ctx context.Context, q *store.Queries, from []RequestState, cur Request, spec TurnEndSpec) (bool, Request, *Message, error) {
+	if spec.MarkDelivered {
+		if _, err := q.MarkStarterMessagesDelivered(ctx, store.MarkStarterMessagesDeliveredParams{
+			Now: msp(spec.Now), ThreadID: spec.ID,
+		}); err != nil {
+			return false, Request{}, nil, err
+		}
 	}
-	n, err := q.FinishPeerRequest(ctx, store.FinishPeerRequestParams{
-		ToState: string(f.To), Reason: optional(string(f.Reason)), Summary: optional(f.Summary),
-		Now: f.Now.UnixMilli(), ID: f.ID, FromStates: statesJSON(from),
-		Attempt: f.Attempt, Instance: f.Instance, DueBy: msp(ptrTime(f.DueBy)), ClaimedBefore: msp(ptrTime(f.ClaimedBefore)),
+	toState := ReqIdle
+	var nextDeadline *int64
+	var closedReason *string
+	if cur.ParentID != "" {
+		toState = ReqClosed
+		cr := "child_done"
+		closedReason = &cr
+	} else if !spec.MarkDelivered {
+		pending, err := listUndeliveredStarterTx(ctx, q, spec.ID)
+		if err != nil {
+			return false, Request{}, nil, err
+		}
+		if len(pending) > 0 {
+			toState = ReqWaiting
+			nextDeadline = msp(spec.Now.Add(QueueTTL))
+		}
+	}
+	outcomeStr := string(spec.Outcome)
+	n, err := q.EndPeerTurn(ctx, store.EndPeerTurnParams{
+		ToState:       string(toState),
+		Reason:        optional(string(spec.Reason)),
+		Summary:       optional(spec.Summary),
+		TurnOutcome:   &outcomeStr,
+		DeadlineAt:    nextDeadline,
+		ClosedReason:  closedReason,
+		Now:           spec.Now.UnixMilli(),
+		ID:            spec.ID,
+		FromStates:    statesJSON(from),
+		Attempt:       spec.Attempt,
+		Instance:      spec.Instance,
+		DueBy:         msp(ptrTime(spec.DueBy)),
+		ClaimedBefore: msp(ptrTime(spec.ClaimedBefore)),
 	})
 	if err != nil || n == 0 {
 		return false, Request{}, nil, err
 	}
-	r, _, err := getRequest(ctx, q, f.ID)
+	maxSeq, err := q.MaxThreadMessageSeq(ctx, spec.ID)
+	if err != nil {
+		return false, Request{}, nil, err
+	}
+	msgSeq := maxSeq + 1
+	if err := insertThreadMessageTx(ctx, q, ThreadMessage{
+		ThreadID:    spec.ID,
+		Seq:         msgSeq,
+		Side:        SideTarget,
+		Text:        targetMessageText(spec.Outcome, spec.Reason, spec.Summary),
+		TurnOutcome: spec.Outcome,
+		TurnReason:  spec.Reason,
+		CreatedAt:   spec.Now,
+		DeliveredAt: spec.Now,
+	}); err != nil {
+		return false, Request{}, nil, err
+	}
+	r, _, err := getRequest(ctx, q, spec.ID)
 	if err != nil {
 		return false, Request{}, nil, err
 	}
 	m := Message{
-		ID: resultMessageID(r.ID), Kind: KindResult, RequestID: r.ID, Sender: r.Target, Target: r.Sender,
-		Body: resultBody(r), CreatedAt: f.Now,
+		ID: resultMessageID(r.ID, msgSeq), Kind: KindResult, RequestID: r.ID, Sender: r.Target, Target: r.Sender,
+		Body: resultBody(spec.Outcome, spec.Reason, spec.Summary), CreatedAt: spec.Now,
 	}
 	if m.Seq, err = q.InsertPeerMessage(ctx, store.InsertPeerMessageParams{
 		ID: m.ID, Kind: string(m.Kind), RequestID: &m.RequestID, Sender: m.Sender, Target: m.Target,
@@ -306,6 +430,27 @@ func finishRowTx(ctx context.Context, q *store.Queries, from []RequestState, f F
 	return true, r, &m, nil
 }
 
+// closeRowTx is the only writer of ended thread states (closed, cancelled,
+// expired).
+func closeRowTx(ctx context.Context, q *store.Queries, from []RequestState, id string, to RequestState, closedReason string, closesBy *time.Time, now time.Time) (bool, Request, error) {
+	if !to.Terminal() {
+		return false, Request{}, errors.New("peer: close to a non-ended state")
+	}
+	n, err := q.ClosePeerThread(ctx, store.ClosePeerThreadParams{
+		ToState:      string(to),
+		ClosedReason: optional(closedReason),
+		Now:          now.UnixMilli(),
+		ID:           id,
+		FromStates:   statesJSON(from),
+		ClosesBy:     msp(ptrTime(closesBy)),
+	})
+	if err != nil || n == 0 {
+		return false, Request{}, err
+	}
+	r, _, err := getRequest(ctx, q, id)
+	return true, r, err
+}
+
 func (d dbStore) RunningRequests(ctx context.Context, target string) ([]Request, error) {
 	rows, err := d.s.Queries().ListPeerRequestsInState(ctx, store.ListPeerRequestsInStateParams{Target: target, State: string(ReqRunning)})
 	return requestsFrom(rows), err
@@ -313,6 +458,11 @@ func (d dbStore) RunningRequests(ctx context.Context, target string) ([]Request,
 
 func (d dbStore) DueRequests(ctx context.Context, now time.Time) ([]Request, error) {
 	rows, err := d.s.Queries().ListDuePeerRequests(ctx, msp(now))
+	return requestsFrom(rows), err
+}
+
+func (d dbStore) ClosingThreads(ctx context.Context, now time.Time) ([]Request, error) {
+	rows, err := d.s.Queries().ListClosingPeerThreads(ctx, msp(now))
 	return requestsFrom(rows), err
 }
 
@@ -440,18 +590,48 @@ func timeFrom(ms *int64) time.Time {
 func requestFrom(r store.PeerRequest) Request {
 	return Request{
 		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: deref(r.Repo),
-		State: RequestState(r.State), Attempt: r.Attempt, Instance: deref(r.Instance), TokenHash: deref(r.RunTokenHash),
-		DeliveredAt: timeFrom(r.DeliveredAt), ClaimedAt: timeFrom(r.ClaimedAt), DeadlineAt: timeFrom(r.DeadlineAt),
+		State: RequestState(r.State), Attempt: r.Attempt, Turn: r.Turn,
+		Instance: deref(r.Instance), TokenHash: deref(r.RunTokenHash),
+		DeliveredAt: timeFrom(r.DeliveredAt), ClaimedAt: timeFrom(r.ClaimedAt),
+		DeadlineAt: timeFrom(r.DeadlineAt), ClosesAt: timeFrom(r.ClosesAt),
+		ClosedReason:   deref(r.ClosedReason),
 		ApprovalCycles: r.ApprovalCycles, Tool: deref(r.Tool), Step: deref(r.Step), StepHash: deref(r.StepHash),
-		ParentID: deref(r.ParentID), NotifiedAt: timeFrom(r.NotifiedAt), PromptID: deref(r.PromptID),
+		AuthorizedStepHash: deref(r.AuthorizedStepHash), AuthorizedLimit: r.AuthorizedLimit,
+		ParkedSeq: deref64(r.ParkedSeq),
+		ParentID:  deref(r.ParentID), NotifiedAt: timeFrom(r.NotifiedAt), PromptID: deref(r.PromptID),
 		Reason: FailReason(deref(r.Reason)), Summary: deref(r.Summary),
-		CreatedAt: time.UnixMilli(r.CreatedAt), UpdatedAt: time.UnixMilli(r.UpdatedAt),
+		LastTurnOutcome: TurnOutcome(deref(r.LastTurnOutcome)),
+		CreatedAt:       time.UnixMilli(r.CreatedAt), UpdatedAt: time.UnixMilli(r.UpdatedAt),
 		ParkKind: ParkKind(deref(r.ParkKind)), Fingerprint: deref(r.Fingerprint), ParkReason: deref(r.ParkReason),
-		SpentUSD: r.SpentUsd, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUsd, AllowanceSeconds: r.AllowanceSeconds,
-		ParkGrantable: r.ParkGrantable, GrantedRound: deref64(r.GrantedRound), RequireApproval: r.RequireApproval,
-		DecidedRound: deref64(r.DecidedRound), DecidedFingerprint: deref(r.DecidedFingerprint),
+		SpentUSD: r.SpentUsd, SessionSpentUSD: r.SessionSpentUsd, UsedSeconds: r.UsedSeconds,
+		AllowanceUSD: r.AllowanceUsd, AllowanceSeconds: r.AllowanceSeconds,
+		ParkGrantable: r.ParkGrantable, GrantedRound: deref64(r.GrantedRound), GrantedScope: deref(r.GrantedScope),
+		RequireApproval: r.RequireApproval,
+		DecidedRound:    deref64(r.DecidedRound), DecidedFingerprint: deref(r.DecidedFingerprint),
 		DecidedScope: deref(r.DecidedScope), DecidedDecision: deref(r.DecidedDecision),
 	}
+}
+
+func threadMessageFrom(m store.PeerThreadMessage) ThreadMessage {
+	return ThreadMessage{
+		ThreadID:    m.ThreadID,
+		Seq:         m.Seq,
+		Side:        ThreadSide(m.Side),
+		Text:        m.Text,
+		TurnOutcome: TurnOutcome(deref(m.TurnOutcome)),
+		TurnReason:  FailReason(deref(m.TurnReason)),
+		CreatedAt:   time.UnixMilli(m.CreatedAt),
+		DeliveredAt: timeFrom(m.DeliveredAt),
+		ReadAt:      timeFrom(m.ReadAt),
+	}
+}
+
+func threadMessagesFrom(rows []store.PeerThreadMessage) []ThreadMessage {
+	out := make([]ThreadMessage, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, threadMessageFrom(r))
+	}
+	return out
 }
 
 func deref64(p *int64) int64 {

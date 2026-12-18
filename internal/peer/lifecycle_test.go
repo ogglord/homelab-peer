@@ -11,7 +11,7 @@ import (
 	"github.com/ogglord/homelab-peer/internal/hemma"
 )
 
-// reachState puts request id on target into want using only real Service
+// reachState puts thread id on target into want using only real Service
 // transitions (no raw SQL state writes). Returns the latest run token when
 // want is running or parked.
 func reachState(t *testing.T, h *hub, clk *clock, target Caller, inst, id string, want RequestState) string {
@@ -27,6 +27,12 @@ func reachState(t *testing.T, h *hub, clk *clock, target Caller, inst, id string
 		}
 		return ""
 	}
+	if want == ReqClosed {
+		if _, err := h.svc.Close(ctx, homelab, id); err != nil {
+			t.Fatal(err)
+		}
+		return ""
+	}
 	if want == ReqCancelled {
 		if _, err := h.svc.Cancel(ctx, homelab, id); err != nil {
 			t.Fatal(err)
@@ -34,28 +40,25 @@ func reachState(t *testing.T, h *hub, clk *clock, target Caller, inst, id string
 		return ""
 	}
 	if want == ReqExpired {
-		clk.set(clk.now().Add(QueueTTL + time.Minute))
+		clk.set(clk.now().Add(ThreadTTL + time.Minute))
 		if n, err := h.svc.Sweep(ctx, clk.now()); err != nil || n == 0 {
 			t.Fatalf("expire %s: n=%d err=%v", id, n, err)
 		}
 		return ""
 	}
-	_, token, err := h.svc.Claim(ctx, target, id, 0, inst)
+	co, err := h.svc.Claim(ctx, target, id, 0, inst, false)
 	if err != nil {
 		t.Fatalf("claim %s: %v", id, err)
 	}
+	token := co.RunToken
 	if want == ReqRunning {
 		return token
 	}
-	if want == ReqDone || want == ReqFailed {
-		var reason FailReason
-		if want == ReqFailed {
-			reason = FailRunFailed
-		}
+	if want == ReqIdle {
 		if _, discarded, err := h.svc.PostResult(ctx, target, ResultIn{
-			ID: id, Instance: inst, Attempt: 1, State: want, Reason: reason,
+			ID: id, Instance: inst, Attempt: 1, Outcome: TurnDone, Summary: "done",
 		}); err != nil || discarded {
-			t.Fatalf("result %s: discarded=%v err=%v", want, discarded, err)
+			t.Fatalf("result idle: discarded=%v err=%v", discarded, err)
 		}
 		return token
 	}
@@ -67,8 +70,8 @@ func reachState(t *testing.T, h *hub, clk *clock, target Caller, inst, id string
 	if want == ReqParked {
 		return token
 	}
-	if want == ReqApproved || want == ReqDenied {
-		if _, err := h.decide(t, id, want == ReqApproved); err != nil {
+	if want == ReqApproved {
+		if _, err := h.decide(t, id, true); err != nil {
 			t.Fatal(err)
 		}
 		return token
@@ -78,7 +81,7 @@ func reachState(t *testing.T, h *hub, clk *clock, target Caller, inst, id string
 }
 
 // The SQLite peer_requests table's state CHECK constraints must match the
-// Go transition table's states and ended states.
+// Go transition table's states, turn-less states (idle + ended) and ended states.
 func TestSchemaStateCheckMatchesLifecycleTable(t *testing.T) {
 	t.Parallel()
 	h := newHub(t)
@@ -88,8 +91,8 @@ func TestSchemaStateCheckMatchesLifecycleTable(t *testing.T) {
 	}
 	re := regexp.MustCompile(`state IN \(([^)]+)\)`)
 	matches := re.FindAllStringSubmatch(ddl, -1)
-	if len(matches) != 2 {
-		t.Fatalf("expected 2 state IN (...) clauses in peer_requests DDL, got %d:\n%s", len(matches), ddl)
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 state IN (...) clauses in peer_requests DDL, got %d:\n%s", len(matches), ddl)
 	}
 	parse := func(list string) []string {
 		var out []string
@@ -104,9 +107,14 @@ func TestSchemaStateCheckMatchesLifecycleTable(t *testing.T) {
 	if got := parse(matches[0][1]); !slices.Equal(got, wantAll) {
 		t.Fatalf("schema state CHECK %v != Go AllStates %v", got, wantAll)
 	}
+	wantNoDeadline := append([]string{string(ReqIdle)}, EndedStates()...)
+	slices.Sort(wantNoDeadline)
+	if got := parse(matches[1][1]); !slices.Equal(got, wantNoDeadline) {
+		t.Fatalf("schema deadline CHECK %v != Go idle+EndedStates %v", got, wantNoDeadline)
+	}
 	wantEnded := EndedStates()
 	slices.Sort(wantEnded)
-	if got := parse(matches[1][1]); !slices.Equal(got, wantEnded) {
+	if got := parse(matches[2][1]); !slices.Equal(got, wantEnded) {
 		t.Fatalf("schema ended CHECK %v != Go EndedStates %v", got, wantEnded)
 	}
 }
@@ -114,7 +122,7 @@ func TestSchemaStateCheckMatchesLifecycleTable(t *testing.T) {
 // Every row of lifecycleTable is exercised: an allowed from-state transitions
 // to the expected to-state, and a disallowed from-state is refused without
 // changing the row. All subtests share one in-memory hub with distinct hosts
-// and request ids so the test stays fast.
+// and thread ids so the test stays fast.
 func TestLifecycleTransitionTable(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -187,14 +195,14 @@ func TestLifecycleTransitionTable(t *testing.T) {
 		trClaim: {
 			allow: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)
-				r, tok, err := h.svc.Claim(ctx, e.target, e.id, 0, e.inst)
-				if err != nil || tok == "" || r.State != ReqRunning {
-					t.Fatalf("claim: %+v %v", r, err)
+				co, err := h.svc.Claim(ctx, e.target, e.id, 0, e.inst, false)
+				if err != nil || co.RunToken == "" || co.Request.State != ReqRunning {
+					t.Fatalf("claim: %+v %v", co, err)
 				}
 			},
 			deny: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqParked)
-				if _, _, err := h.svc.Claim(ctx, e.target, e.id, 1, e.inst); err != ErrNotClaimable {
+				if _, err := h.svc.Claim(ctx, e.target, e.id, 1, e.inst, false); err != ErrNotClaimable {
 					t.Fatalf("claim from parked: %v", err)
 				}
 			},
@@ -217,14 +225,14 @@ func TestLifecycleTransitionTable(t *testing.T) {
 		trResult: {
 			allow: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqRunning)
-				r, discarded, err := h.svc.PostResult(ctx, e.target, ResultIn{ID: e.id, Instance: e.inst, Attempt: 1, State: ReqDone})
-				if err != nil || discarded || r.State != ReqDone {
+				r, discarded, err := h.svc.PostResult(ctx, e.target, ResultIn{ID: e.id, Instance: e.inst, Attempt: 1, Outcome: TurnDone})
+				if err != nil || discarded || r.State != ReqIdle || r.LastTurnOutcome != TurnDone {
 					t.Fatalf("result: %+v discarded=%v err=%v", r, discarded, err)
 				}
 			},
 			deny: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqParked)
-				r, discarded, err := h.svc.PostResult(ctx, e.target, ResultIn{ID: e.id, Instance: e.inst, Attempt: 1, State: ReqDone})
+				r, discarded, err := h.svc.PostResult(ctx, e.target, ResultIn{ID: e.id, Instance: e.inst, Attempt: 1, Outcome: TurnDone})
 				if err != nil || !discarded || r.State != ReqParked {
 					t.Fatalf("result from parked: %+v discarded=%v err=%v", r, discarded, err)
 				}
@@ -234,14 +242,14 @@ func TestLifecycleTransitionTable(t *testing.T) {
 			allow: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqRunning)
 				now := clk.now().Add(runExpiry)
-				won, err := h.svc.transitionFinish(ctx, trLose, FinishSpec{ID: e.id, DueBy: &now, To: ReqFailed, Reason: FailTimeout, Now: now})
-				if err != nil || !won || h.req(t, e.id).State != ReqFailed {
-					t.Fatalf("lose: won=%v err=%v state=%s", won, err, h.req(t, e.id).State)
+				won, err := h.svc.transitionEndTurn(ctx, trLose, TurnEndSpec{ID: e.id, DueBy: &now, Outcome: TurnFailed, Reason: FailTimeout, Now: now})
+				if err != nil || !won || h.req(t, e.id).State != ReqIdle || h.req(t, e.id).Reason != FailTimeout {
+					t.Fatalf("lose: won=%v err=%v req=%+v", won, err, h.req(t, e.id))
 				}
 			},
 			deny: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)
-				won, err := h.svc.transitionFinish(ctx, trLose, FinishSpec{ID: e.id, To: ReqFailed, Reason: FailListenerLost, Now: clk.now()})
+				won, err := h.svc.transitionEndTurn(ctx, trLose, TurnEndSpec{ID: e.id, Outcome: TurnFailed, Reason: FailListenerLost, Now: clk.now()})
 				if err != nil || won || h.req(t, e.id).State != ReqWaiting {
 					t.Fatalf("lose from waiting: won=%v err=%v state=%s", won, err, h.req(t, e.id).State)
 				}
@@ -251,7 +259,7 @@ func TestLifecycleTransitionTable(t *testing.T) {
 			allow: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)
 				h.svc.failGateUnverified(ctx, e.id)
-				if r := h.req(t, e.id); r.State != ReqFailed || r.Reason != FailGateUnverified {
+				if r := h.req(t, e.id); r.State != ReqIdle || r.Reason != FailGateUnverified {
 					t.Fatalf("reject_gate: %+v", r)
 				}
 			},
@@ -280,7 +288,7 @@ func TestLifecycleTransitionTable(t *testing.T) {
 		trDeny: {
 			allow: func(t *testing.T, e env) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqParked)
-				if r, err := h.decide(t, e.id, false); err != nil || r.State != ReqDenied {
+				if r, err := h.decide(t, e.id, false); err != nil || r.State != ReqIdle || r.LastTurnOutcome != TurnDenied {
 					t.Fatalf("deny: %+v %v", r, err)
 				}
 			},
@@ -288,6 +296,52 @@ func TestLifecycleTransitionTable(t *testing.T) {
 				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)
 				if _, err := h.svc.ApplyDecision(ctx, defaultPhone.stepDecision(t, e.id, 1, stepHash, hemma.DecisionDeny, clk.now().Add(time.Minute))); err != RefusedNotParked {
 					t.Fatalf("deny from waiting: %v", err)
+				}
+			},
+		},
+		trExpireTurn: {
+			allow: func(t *testing.T, e env) {
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)
+				now := clk.now().Add(QueueTTL + time.Minute)
+				won, err := h.svc.transitionEndTurn(ctx, trExpireTurn, TurnEndSpec{ID: e.id, DueBy: &now, Outcome: TurnExpired, MarkDelivered: true, Now: now})
+				if err != nil || !won || h.req(t, e.id).State != ReqIdle || h.req(t, e.id).LastTurnOutcome != TurnExpired {
+					t.Fatalf("expire_turn: won=%v err=%v req=%+v", won, err, h.req(t, e.id))
+				}
+			},
+			deny: func(t *testing.T, e env) {
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqClosed)
+				won, err := h.svc.transitionEndTurn(ctx, trExpireTurn, TurnEndSpec{ID: e.id, Outcome: TurnExpired, Now: clk.now()})
+				if err != nil || won || h.req(t, e.id).State != ReqClosed {
+					t.Fatalf("expire_turn from closed: won=%v err=%v state=%s", won, err, h.req(t, e.id).State)
+				}
+			},
+		},
+		trReply: {
+			allow: func(t *testing.T, e env) {
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqIdle)
+				r, m, err := h.svc.Reply(ctx, homelab, e.id, "follow up", "")
+				if err != nil || r.State != ReqWaiting || r.Turn != 2 || m.Seq != 3 {
+					t.Fatalf("reply: %+v %+v %v", r, m, err)
+				}
+			},
+			deny: func(t *testing.T, e env) {
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqClosed)
+				if _, _, err := h.svc.Reply(ctx, homelab, e.id, "too late", ""); err != ErrAlreadyTerminal {
+					t.Fatalf("reply to closed: %v", err)
+				}
+			},
+		},
+		trClose: {
+			allow: func(t *testing.T, e env) {
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqIdle)
+				if r, err := h.svc.Close(ctx, homelab, e.id); err != nil || r.State != ReqClosed {
+					t.Fatalf("close: %+v %v", r, err)
+				}
+			},
+			deny: func(t *testing.T, e env) {
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqCancelled)
+				if _, err := h.svc.Close(ctx, homelab, e.id); err != ErrAlreadyTerminal {
+					t.Fatalf("close from cancelled: %v", err)
 				}
 			},
 		},
@@ -299,26 +353,26 @@ func TestLifecycleTransitionTable(t *testing.T) {
 				}
 			},
 			deny: func(t *testing.T, e env) {
-				reachState(t, h, clk, e.target, e.inst, e.id, ReqDone)
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqClosed)
 				if _, err := h.svc.Cancel(ctx, homelab, e.id); err != ErrAlreadyTerminal {
-					t.Fatalf("cancel from done: %v", err)
+					t.Fatalf("cancel from closed: %v", err)
 				}
 			},
 		},
-		trExpire: {
+		trExpireThread: {
 			allow: func(t *testing.T, e env) {
-				reachState(t, h, clk, e.target, e.inst, e.id, ReqWaiting)
-				now := clk.now().Add(QueueTTL + time.Minute)
-				won, err := h.svc.transitionFinish(ctx, trExpire, FinishSpec{ID: e.id, DueBy: &now, To: ReqExpired, Now: now})
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqIdle)
+				now := clk.now().Add(ThreadTTL + time.Minute)
+				won, err := h.svc.transitionExpireThread(ctx, e.id, now)
 				if err != nil || !won || h.req(t, e.id).State != ReqExpired {
-					t.Fatalf("expire: won=%v err=%v state=%s", won, err, h.req(t, e.id).State)
+					t.Fatalf("expire_thread: won=%v err=%v state=%s", won, err, h.req(t, e.id).State)
 				}
 			},
 			deny: func(t *testing.T, e env) {
-				reachState(t, h, clk, e.target, e.inst, e.id, ReqDone)
-				won, err := h.svc.transitionFinish(ctx, trExpire, FinishSpec{ID: e.id, To: ReqExpired, Now: clk.now()})
-				if err != nil || won || h.req(t, e.id).State != ReqDone {
-					t.Fatalf("expire from done: won=%v err=%v state=%s", won, err, h.req(t, e.id).State)
+				reachState(t, h, clk, e.target, e.inst, e.id, ReqClosed)
+				won, err := h.svc.transitionExpireThread(ctx, e.id, clk.now().Add(ThreadTTL+time.Minute))
+				if err != nil || won || h.req(t, e.id).State != ReqClosed {
+					t.Fatalf("expire_thread from closed: won=%v err=%v state=%s", won, err, h.req(t, e.id).State)
 				}
 			},
 		},
@@ -337,13 +391,12 @@ func TestLifecycleTransitionTable(t *testing.T) {
 	}
 }
 
-// Behaviour fix #1: cancelling a request that was not running (waiting or
-// parked) does not push the host's queue; cancelling a running request does.
+// Behaviour fix #1: cancelling a thread that was not running (waiting or
+// parked) does not push the host's queue; cancelling a running thread does.
 func TestCancelNonRunningDoesNotPushQueue(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// Waiting request cancelled: a delivered sibling stays delivered (no requeue/push).
 	h, clk := reqHub(t)
 	h.hello(t, haCaller, haInst)
 	reachState(t, h, clk, haCaller, haInst, "r-wait", ReqWaiting)
@@ -355,7 +408,6 @@ func TestCancelNonRunningDoesNotPushQueue(t *testing.T) {
 		t.Fatalf("cancelling waiting pushed queue: r-deliv state = %s, want delivered", r.State)
 	}
 
-	// Parked request cancelled: sibling delivered after the park stays delivered.
 	reachState(t, h, clk, haCaller, haInst, "r-park", ReqParked)
 	if _, err := h.svc.st.MarkDelivered(ctx, "r-deliv", 0, fromStates(trDeliver), clk.now()); err != nil {
 		t.Fatal(err)
@@ -367,7 +419,6 @@ func TestCancelNonRunningDoesNotPushQueue(t *testing.T) {
 		t.Fatalf("cancelling parked pushed queue: r-deliv state = %s, want delivered", r.State)
 	}
 
-	// Running request cancelled: host queue IS pushed (delivered sibling requeues to waiting).
 	reachState(t, h, clk, haCaller, haInst, "r-run", ReqRunning)
 	if _, err := h.svc.Cancel(ctx, homelab, "r-run"); err != nil {
 		t.Fatal(err)
@@ -377,7 +428,7 @@ func TestCancelNonRunningDoesNotPushQueue(t *testing.T) {
 	}
 }
 
-// Cancelling a request that was previously parked, then approved and claimed
+// Cancelling a thread that was previously parked, then approved and claimed
 // again (now running), must not withdraw the already-decided prompt.
 func TestCancelApprovedRunningDoesNotWithdrawOldPrompt(t *testing.T) {
 	t.Parallel()
@@ -387,7 +438,7 @@ func TestCancelApprovedRunningDoesNotWithdrawOldPrompt(t *testing.T) {
 	h.svc.SetPrompter(p)
 	h.hello(t, haCaller, haInst)
 	reachState(t, h, clk, haCaller, haInst, "r1", ReqApproved)
-	if _, _, err := h.svc.Claim(ctx, haCaller, "r1", 1, haInst); err != nil {
+	if _, err := h.svc.Claim(ctx, haCaller, "r1", 1, haInst, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.svc.Cancel(ctx, homelab, "r1"); err != nil {

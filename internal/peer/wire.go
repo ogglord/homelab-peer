@@ -12,6 +12,7 @@ type helloBody struct {
 	SupportsRequireApproval bool      `json:"supports_require_approval,omitempty"`
 	Version                 string    `json:"version,omitempty"`
 	Description             string    `json:"description,omitempty"`
+	DataAddr                string    `json:"data_addr,omitempty"`
 }
 
 type identityJSON struct {
@@ -48,16 +49,54 @@ type ackBody struct {
 }
 
 type claimBody struct {
-	Attempt   int64  `json:"attempt"`
-	Instance  string `json:"instance"`
-	RequestID string `json:"request_id"`
+	Attempt    int64  `json:"attempt"`
+	Instance   string `json:"instance"`
+	RequestID  string `json:"request_id"`
+	HasSession bool   `json:"has_session,omitempty"`
+}
+
+type claimThreadJSON struct {
+	NewMessages []threadMessageJSON `json:"new_messages,omitempty"`
+	History     []threadMessageJSON `json:"history,omitempty"`
 }
 
 type claimResultJSON struct {
-	Request          requestJSON `json:"request"`
-	RunToken         string      `json:"run_token"`
-	RemainingUSD     float64     `json:"remaining_usd"`
-	RemainingSeconds int64       `json:"remaining_seconds"`
+	Request          requestJSON     `json:"request"`
+	RunToken         string          `json:"run_token"`
+	RemainingUSD     float64         `json:"remaining_usd"`
+	RemainingSeconds int64           `json:"remaining_seconds"`
+	ApprovedStepHash string          `json:"approved_step_hash,omitempty"`
+	ApprovedStepText string          `json:"approved_step_text,omitempty"`
+	LimitApproved    bool            `json:"limit_approved,omitempty"`
+	DeniedReason     string          `json:"denied_reason,omitempty"`
+	DeniedStep       string          `json:"denied_step,omitempty"`
+	Thread           claimThreadJSON `json:"thread"`
+}
+
+type replyBody struct {
+	Text string `json:"text"`
+}
+
+type replyResultJSON struct {
+	Request requestJSON       `json:"request"`
+	Message threadMessageJSON `json:"message"`
+}
+
+type threadReadBody struct {
+	Attempt  int64  `json:"attempt"`
+	Instance string `json:"instance"`
+	RunToken string `json:"run_token"`
+}
+
+type threadMessageJSON struct {
+	Seq         int64        `json:"seq"`
+	Side        ThreadSide   `json:"side"`
+	Text        string       `json:"text"`
+	TurnOutcome *TurnOutcome `json:"turn_outcome,omitempty"`
+	TurnReason  *FailReason  `json:"turn_reason,omitempty"`
+	CreatedAt   time.Time    `json:"created_at"`
+	DeliveredAt *time.Time   `json:"delivered_at,omitempty"`
+	ReadAt      *time.Time   `json:"read_at,omitempty"`
 }
 
 type parkBody struct {
@@ -76,14 +115,14 @@ type parkBody struct {
 }
 
 type resultPostBody struct {
-	Attempt     int64        `json:"attempt"`
-	Instance    string       `json:"instance"`
-	Outcome     RequestState `json:"outcome"`
-	Reason      FailReason   `json:"reason,omitempty"`
-	RequestID   string       `json:"request_id"`
-	SpentUSD    float64      `json:"spent_usd,omitempty"`
-	Summary     string       `json:"summary,omitempty"`
-	UsedSeconds int64        `json:"used_seconds,omitempty"`
+	Attempt     int64       `json:"attempt"`
+	Instance    string      `json:"instance"`
+	Outcome     TurnOutcome `json:"outcome"`
+	Reason      FailReason  `json:"reason,omitempty"`
+	RequestID   string      `json:"request_id"`
+	SpentUSD    float64     `json:"spent_usd,omitempty"`
+	Summary     string      `json:"summary,omitempty"`
+	UsedSeconds int64       `json:"used_seconds,omitempty"`
 }
 
 type resultAckJSON struct {
@@ -113,6 +152,7 @@ type requestJSON struct {
 	Repo             *string      `json:"repo,omitempty"`
 	State            RequestState `json:"state"`
 	Attempt          int64        `json:"attempt"`
+	Turn             int64        `json:"turn"`
 	Instance         *string      `json:"instance"`
 	ApprovalCycles   int64        `json:"approval_cycles"`
 	Tool             *string      `json:"tool"`
@@ -120,11 +160,14 @@ type requestJSON struct {
 	StepHash         *string      `json:"step_hash"`
 	Summary          *string      `json:"summary"`
 	Reason           *FailReason  `json:"reason"`
+	LastTurnOutcome  *TurnOutcome `json:"last_turn_outcome,omitempty"`
+	ClosedReason     *string      `json:"closed_reason,omitempty"`
 	CreatedAt        time.Time    `json:"created_at"`
 	UpdatedAt        time.Time    `json:"updated_at"`
 	DeliveredAt      *time.Time   `json:"delivered_at"`
 	ClaimedAt        *time.Time   `json:"claimed_at"`
 	ExpiresAt        *time.Time   `json:"expires_at"`
+	ClosesAt         *time.Time   `json:"closes_at,omitempty"`
 	NotifiedAt       *time.Time   `json:"notified_at"`
 	ParentID         *string      `json:"parent_id"`
 	ParkKind         *ParkKind    `json:"park_kind"`
@@ -135,16 +178,19 @@ type requestJSON struct {
 	UsedSeconds      int64        `json:"used_seconds"`
 	AllowanceUSD     float64      `json:"allowance_usd"`
 	AllowanceSeconds int64        `json:"allowance_seconds"`
-	// Granted: the request holds a whole-request approval
-	// (docs/whole-request-approval.md); a listener's runs of it then skip
-	// the untrusted-sender rule.
-	Granted bool `json:"granted,omitempty"`
-	// RequireApproval: the request parks on every call outside the allow
+	// Granted: the thread holds a whole-thread approval (docs/threads.md);
+	// a listener's runs of it then skip the untrusted-sender rule.
+	Granted      bool    `json:"granted,omitempty"`
+	GrantedScope *string `json:"granted_scope,omitempty"`
+	// RequireApproval: the thread parks on every call outside the allow
 	// list even when its sender is trusted, until approved whole.
-	RequireApproval bool `json:"require_approval,omitempty"`
+	RequireApproval bool                `json:"require_approval,omitempty"`
+	MessageCount    int                 `json:"message_count,omitempty"`
+	Messages        []threadMessageJSON `json:"messages,omitempty"`
 }
 
-// requestFrameJSON is a pushed request (SSE event: request).
+// requestFrameJSON is a pushed turn (SSE event: request). Step authorization
+// is never carried on the frame: Claim returns it explicitly and consumes it.
 type requestFrameJSON struct {
 	ID             string       `json:"id"`
 	Sender         string       `json:"sender"`
@@ -153,8 +199,8 @@ type requestFrameJSON struct {
 	Repo           *string      `json:"repo,omitempty"`
 	State          RequestState `json:"state"`
 	Attempt        int64        `json:"attempt"`
+	Turn           int64        `json:"turn"`
 	ApprovalCycles int64        `json:"approval_cycles"`
-	StepHash       *string      `json:"step_hash"`
 	ParentID       *string      `json:"parent_id"`
 	CreatedAt      time.Time    `json:"created_at"`
 	ExpiresAt      time.Time    `json:"expires_at"`
@@ -180,6 +226,7 @@ type PeerHostJSON struct {
 	VersionState string    `json:"version_state,omitempty"`
 	Gate         string    `json:"gate"`
 	Description  string    `json:"description,omitempty"`
+	DataAddr     string    `json:"data_addr,omitempty"`
 }
 
 // HostJSON is a peer host as the operator sees it.
@@ -192,6 +239,7 @@ type HostJSON struct {
 	GateUnverified    bool      `json:"gate_unverified,omitempty"`
 	Version           string    `json:"version,omitempty"`
 	VersionState      string    `json:"version_state,omitempty"`
+	DataAddr          string    `json:"data_addr,omitempty"`
 }
 
 // HubJSON is the hub's state for the operator (peer-hub status).
@@ -252,17 +300,47 @@ func messagesOut(ms []Message) []messageJSON {
 	return out
 }
 
+func threadMessageOut(m ThreadMessage) threadMessageJSON {
+	out := threadMessageJSON{
+		Seq: m.Seq, Side: m.Side, Text: m.Text, CreatedAt: m.CreatedAt,
+		DeliveredAt: timeOut(m.DeliveredAt), ReadAt: timeOut(m.ReadAt),
+	}
+	if m.TurnOutcome != "" {
+		o := m.TurnOutcome
+		out.TurnOutcome = &o
+	}
+	if m.TurnReason != "" {
+		r := m.TurnReason
+		out.TurnReason = &r
+	}
+	return out
+}
+
+func threadMessagesOut(ms []ThreadMessage) []threadMessageJSON {
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]threadMessageJSON, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, threadMessageOut(m))
+	}
+	return out
+}
+
 func requestOut(r Request) requestJSON {
 	out := requestJSON{
 		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
-		State: r.State, Attempt: r.Attempt, Instance: optional(r.Instance),
+		State: r.State, Attempt: r.Attempt, Turn: r.Turn, Instance: optional(r.Instance),
 		ApprovalCycles: r.ApprovalCycles, Tool: optional(r.Tool), Step: optional(r.Step), StepHash: optional(r.StepHash),
-		Summary: optional(r.Summary), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
-		DeliveredAt: timeOut(r.DeliveredAt), ClaimedAt: timeOut(r.ClaimedAt), ExpiresAt: timeOut(r.DeadlineAt),
+		Summary: optional(r.Summary), ClosedReason: optional(r.ClosedReason),
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		DeliveredAt: timeOut(r.DeliveredAt), ClaimedAt: timeOut(r.ClaimedAt),
+		ExpiresAt: timeOut(r.DeadlineAt), ClosesAt: timeOut(r.ClosesAt),
 		NotifiedAt: timeOut(r.NotifiedAt), ParentID: optional(r.ParentID), Fingerprint: optional(r.Fingerprint),
 		ParkReason: optional(r.ParkReason), PromptID: optional(r.PromptID),
 		SpentUSD: r.SpentUSD, UsedSeconds: r.UsedSeconds, AllowanceUSD: r.AllowanceUSD, AllowanceSeconds: r.AllowanceSeconds,
-		Granted: r.Granted(), RequireApproval: r.RequireApproval,
+		Granted: r.Granted(), GrantedScope: optional(r.GrantedScope), RequireApproval: r.RequireApproval,
+		MessageCount: r.MessageCount, Messages: threadMessagesOut(r.Messages),
 	}
 	if r.ParkKind != "" {
 		k := r.ParkKind
@@ -271,6 +349,10 @@ func requestOut(r Request) requestJSON {
 	if r.Reason != "" {
 		rr := r.Reason
 		out.Reason = &rr
+	}
+	if r.LastTurnOutcome != "" {
+		o := r.LastTurnOutcome
+		out.LastTurnOutcome = &o
 	}
 	return out
 }
@@ -286,8 +368,8 @@ func requestsOut(rs []Request) []requestJSON {
 func frameOut(r Request) requestFrameJSON {
 	return requestFrameJSON{
 		ID: r.ID, Sender: r.Sender, Target: r.Target, Text: r.Text, Repo: optional(r.Repo),
-		State: r.State, Attempt: r.Attempt, ApprovalCycles: r.ApprovalCycles,
-		StepHash: optional(r.StepHash), ParentID: optional(r.ParentID), CreatedAt: r.CreatedAt, ExpiresAt: r.DeadlineAt,
+		State: r.State, Attempt: r.Attempt, Turn: r.Turn, ApprovalCycles: r.ApprovalCycles,
+		ParentID: optional(r.ParentID), CreatedAt: r.CreatedAt, ExpiresAt: r.DeadlineAt,
 	}
 }
 

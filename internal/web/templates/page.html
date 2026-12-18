@@ -58,6 +58,25 @@
   </form>
 </section>
 
+<section aria-label="Threads">
+  <h2>Threads</h2>
+  {{if not $d.Threads}}<p class="muted">No threads yet.</p>{{end}}
+  <ul>
+  {{range $d.Threads}}
+    <li>
+      <div class="row">
+        <span class="grow">{{.Sender}} → {{.Target}} · <span class="mono">{{short 16 .ID}}</span></span>
+        <span class="meta">{{.State}}{{if .Granted}} · granted{{end}} · {{.MessageCount}} msg</span>
+        {{if .Open}}<form method="post" action="/threads/{{.ID}}/cancel" style="margin-left:8px"><button class="link" type="submit">Cancel</button></form>{{end}}
+      </div>
+      {{range .Messages}}
+        <div class="muted" style="margin-top:4px;white-space:pre-wrap"><strong>#{{.Seq}} {{.Side}}</strong>{{if .TurnOutcome}} ({{.TurnOutcome}}{{if .TurnReason}}: {{.TurnReason}}{{end}}){{end}}{{if not .ReadAt.IsZero}} · read{{else if not .DeliveredAt.IsZero}} · delivered{{else}} · sent{{end}}: {{.Text}}</div>
+      {{end}}
+    </li>
+  {{end}}
+  </ul>
+</section>
+
 <section aria-label="Hosts">
   <h2>Hosts</h2>
   {{if not $d.Hub.Hosts}}<p class="muted">No host has contacted the hub yet.</p>{{end}}
@@ -65,6 +84,7 @@
   {{range $d.Hub.Hosts}}
     <li class="row">
       <span class="grow">{{.Name}}</span>
+      {{if .DataAddr}}<span class="meta mono" title="data address">{{.DataAddr}}</span>{{end}}
       {{if .GateUnverified}}<span class="meta bad">gate unverified</span>{{end}}
       <span class="meta mono {{if eq .VersionState "behind"}}warn{{end}}"{{if eq .VersionState "behind"}} title="peer is behind the hub's deployed commit"{{end}}>{{if .Version}}{{.Version}}{{else}}unknown{{end}}{{if eq .VersionState "behind"}} · behind{{end}}</span>
       <span class="meta" title="instance {{.Instance}}, started {{full .InstanceStartedAt}}"><time datetime="{{.LastSeenAt.UTC.Format "2006-01-02T15:04:05Z07:00"}}" title="{{full .LastSeenAt}}">{{ago .LastSeenAt}}</time></span>

@@ -264,7 +264,7 @@ func TestListActivityAcrossCircle(t *testing.T) {
 		t.Fatalf("messages = %+v", got.Messages)
 	}
 
-	r = lab.do(http.MethodGet, "/api/peer/list?state=done&limit=5", nil)
+	r = lab.do(http.MethodGet, "/api/peer/list?state=idle&limit=5", nil)
 	if r.status != http.StatusOK || !strings.Contains(string(r.body), `"requests":[]`) || !strings.Contains(string(r.body), `"id":"s1"`) {
 		t.Fatalf("filtered: %d %s", r.status, r.body)
 	}
@@ -311,12 +311,12 @@ func TestWireMembers(t *testing.T) {
 	}{
 		"PeerRequest": {requestOut(Request{ID: "r"}), "allowance_seconds,allowance_usd,approval_cycles,attempt,claimed_at,created_at,delivered_at," +
 			"expires_at,fingerprint,id,instance,notified_at,parent_id,park_kind,park_reason,prompt_id,reason," +
-			"sender,spent_usd,state,step,step_hash,summary,target,text,tool,updated_at,used_seconds"},
-		"PeerRequestFrame": {frameOut(Request{ID: "r", DeadlineAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,sender,state,step_hash,target,text"},
+			"sender,spent_usd,state,step,step_hash,summary,target,text,tool,turn,updated_at,used_seconds"},
+		"PeerRequestFrame": {frameOut(Request{ID: "r", DeadlineAt: now}), "approval_cycles,attempt,created_at,expires_at,id,parent_id,sender,state,target,text,turn"},
 		"PeerMessage":      {messageOut(Message{ID: "m"}), "body,created_at,delivered,id,kind,phase,read,request_id,sender,seq,target"},
 		"PeerIdentity":     {identityOut(homelab, nil), "cancel,host,kinds,node"},
 		"PeerSendResult":   {sendResultJSON{}, "id,kind,outcome,replayed"},
-		"PeerClaimResult":  {claimResultJSON{}, "remaining_seconds,remaining_usd,request,run_token"},
+		"PeerClaimResult":  {claimResultJSON{}, "remaining_seconds,remaining_usd,request,run_token,thread"},
 		"PeerResultAck":    {resultAckJSON{}, "discarded,request"},
 		"PeerActivity":     {activityJSON{}, "messages,requests"},
 	} {

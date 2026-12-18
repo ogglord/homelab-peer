@@ -72,7 +72,9 @@ func problem(err error) error {
 	case errors.Is(err, ErrSelfRequest):
 		return httpx.Forbidden("self_request", "a run may not send a request to its own host")
 	case errors.Is(err, ErrAlreadyTerminal):
-		return httpx.Conflict("already_terminal", "the request has already finished")
+		return httpx.Conflict("already_terminal", "the thread has already closed")
+	case errors.Is(err, ErrThreadFull):
+		return httpx.Conflict("thread_full", "thread reached 100 messages; start a new thread")
 	case errors.Is(err, ErrInvalidCode):
 		return httpx.Forbidden("invalid_code", "the enrolment code is wrong, used or expired")
 	case errors.Is(err, ErrInvalidKey):
@@ -155,6 +157,9 @@ func AgentHandler(svc *Service, id Identity, log *slog.Logger) http.Handler {
 		"GET /peer/requests/{id}":          svc.httpRequest,
 		"GET /peer/requests/{id}/detail":   svc.httpRequestDetail,
 		"POST /peer/requests/{id}/cancel":  svc.httpCancel,
+		"POST /peer/threads/{id}/messages": svc.httpReply,
+		"POST /peer/threads/{id}/close":    svc.httpClose,
+		"POST /peer/threads/{id}/read":     svc.httpThreadRead,
 	}
 	mux := http.NewServeMux()
 	for pattern, op := range ops {
@@ -198,6 +203,7 @@ func (s *Service) httpHello(r *http.Request, c Caller) (any, error) {
 	res, err := s.Hello(r.Context(), c, HelloIn{
 		Instance: b.Instance, StartedAt: b.StartedAt, Runs: b.Runs, GateUnverified: b.GateUnverified,
 		SupportsRequireApproval: b.SupportsRequireApproval, Version: b.Version, Description: b.Description,
+		DataAddr: b.DataAddr,
 	})
 	if err != nil {
 		return nil, err
@@ -271,6 +277,7 @@ func (s *Service) httpHosts(r *http.Request, _ Caller) (any, error) {
 		out = append(out, PeerHostJSON{
 			Name: h.Name, Up: h.Up, Busy: h.Busy, LastSeenAt: h.LastSeenAt,
 			Version: h.Version, VersionState: h.VersionState, Gate: h.Gate, Description: h.Description,
+			DataAddr: h.DataAddr,
 		})
 	}
 	return out, nil
@@ -297,12 +304,24 @@ func (s *Service) httpClaim(r *http.Request, c Caller) (any, error) {
 	if err := decode(r, &b); err != nil {
 		return nil, err
 	}
-	req, token, err := s.Claim(r.Context(), c, b.RequestID, b.Attempt, b.Instance)
+	out, err := s.Claim(r.Context(), c, b.RequestID, b.Attempt, b.Instance, b.HasSession)
 	if err != nil {
 		return nil, err
 	}
 	return claimResultJSON{
-		Request: requestOut(req), RunToken: token, RemainingUSD: req.RemainingUSD(), RemainingSeconds: req.RemainingSeconds(),
+		Request:          requestOut(out.Request),
+		RunToken:         out.RunToken,
+		RemainingUSD:     out.Request.RemainingUSD(),
+		RemainingSeconds: out.Request.RemainingSeconds(),
+		ApprovedStepHash: out.ApprovedStepHash,
+		ApprovedStepText: out.ApprovedStepText,
+		LimitApproved:    out.LimitApproved,
+		DeniedReason:     out.DeniedReason,
+		DeniedStep:       out.DeniedStep,
+		Thread: claimThreadJSON{
+			NewMessages: threadMessagesOut(out.NewMessages),
+			History:     threadMessagesOut(out.History),
+		},
 	}, nil
 }
 
@@ -328,7 +347,7 @@ func (s *Service) httpResult(r *http.Request, c Caller) (any, error) {
 		return nil, err
 	}
 	req, discarded, err := s.PostResult(r.Context(), c, ResultIn{
-		ID: b.RequestID, Instance: b.Instance, Attempt: b.Attempt, State: b.Outcome,
+		ID: b.RequestID, Instance: b.Instance, Attempt: b.Attempt, Outcome: b.Outcome,
 		Reason: b.Reason, Summary: b.Summary, SpentUSD: b.SpentUSD, UsedSeconds: b.UsedSeconds,
 	})
 	if err != nil {
@@ -359,6 +378,37 @@ func (s *Service) httpCancel(r *http.Request, c Caller) (any, error) {
 		return nil, err
 	}
 	return requestOut(req), nil
+}
+
+func (s *Service) httpReply(r *http.Request, c Caller) (any, error) {
+	var b replyBody
+	if err := decode(r, &b); err != nil {
+		return nil, err
+	}
+	req, tm, err := s.Reply(r.Context(), c, r.PathValue("id"), b.Text, r.Header.Get("X-Peer-Run-Token"))
+	if err != nil {
+		return nil, err
+	}
+	return replyResultJSON{Request: requestOut(req), Message: threadMessageOut(tm)}, nil
+}
+
+func (s *Service) httpClose(r *http.Request, c Caller) (any, error) {
+	req, err := s.Close(r.Context(), c, r.PathValue("id"))
+	if err != nil {
+		return nil, err
+	}
+	return requestOut(req), nil
+}
+
+func (s *Service) httpThreadRead(r *http.Request, c Caller) (any, error) {
+	var b threadReadBody
+	if err := decode(r, &b); err != nil {
+		return nil, err
+	}
+	if err := s.MarkThreadRead(r.Context(), c, r.PathValue("id"), b.Instance, b.RunToken, b.Attempt); err != nil {
+		return nil, err
+	}
+	return nil, errNoContent
 }
 
 // httpRequestEvents streams state changes and linked messages for one request (SSE).
@@ -497,11 +547,11 @@ func (s *Service) Hub(ctx context.Context) (HubJSON, error) {
 	}
 	hosts := make([]HostJSON, 0, len(raw))
 	for _, x := range raw {
-		gateUnverified, ver := s.broker.hostInfo(x.Name)
+		gateUnverified, ver, dataAddr := s.broker.hostInfo(x.Name)
 		hosts = append(hosts, HostJSON{
 			Name: x.Name, Instance: x.Instance, InstanceStartedAt: x.InstanceStartedAt,
 			LastSeenAt: x.LastSeenAt, AckedSeq: x.AckedSeq, GateUnverified: gateUnverified,
-			Version: ver, VersionState: versionState(ver, s.cfg.Version),
+			Version: ver, VersionState: versionState(ver, s.cfg.Version), DataAddr: dataAddr,
 		})
 	}
 	s.stateMu.Lock()

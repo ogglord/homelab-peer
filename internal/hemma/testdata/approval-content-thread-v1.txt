@@ -1,0 +1,7 @@
+hemma-thread-v1
+thread=thr_01JC9Z4K7QH3
+sender=homeassistant
+host=homelab
+message=1 0ef34b2a6d96641f402f2770fcdde56dd70c1f8d1afb7ce76e5d2c20fb5f7c97
+message=3 959c420c194c05bf653fcfc5ffe22c4fc9d2348748cdad28bdda667c4778d9bb
+message=5 8f832bbbb301213efd19d035d5ba736bfd009e23ee6fae83d5e3546424d54a20

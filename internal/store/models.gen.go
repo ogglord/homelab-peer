@@ -48,25 +48,33 @@ type PeerRequest struct {
 	Text               string
 	State              string
 	Attempt            int64
+	Turn               int64
 	Instance           *string
 	RunTokenHash       *string
 	DeliveredAt        *int64
 	ClaimedAt          *int64
 	DeadlineAt         *int64
+	ClosesAt           *int64
+	ClosedReason       *string
 	ApprovalCycles     int64
 	Tool               *string
 	Step               *string
 	StepHash           *string
+	AuthorizedStepHash *string
+	AuthorizedLimit    bool
+	ParkedSeq          *int64
 	NotifiedAt         *int64
 	ParentID           *string
 	Reason             *string
 	Summary            *string
+	LastTurnOutcome    *string
 	CreatedAt          int64
 	UpdatedAt          int64
 	ParkKind           *string
 	Fingerprint        *string
 	ParkReason         *string
 	SpentUsd           float64
+	SessionSpentUsd    float64
 	UsedSeconds        int64
 	AllowanceUsd       float64
 	AllowanceSeconds   int64
@@ -74,9 +82,22 @@ type PeerRequest struct {
 	Repo               *string
 	ParkGrantable      bool
 	GrantedRound       *int64
+	GrantedScope       *string
 	DecidedRound       *int64
 	DecidedFingerprint *string
 	DecidedScope       *string
 	DecidedDecision    *string
 	RequireApproval    bool
+}
+
+type PeerThreadMessage struct {
+	ThreadID    string
+	Seq         int64
+	Side        string
+	Text        string
+	TurnOutcome *string
+	TurnReason  *string
+	CreatedAt   int64
+	DeliveredAt *int64
+	ReadAt      *int64
 }

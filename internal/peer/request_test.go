@@ -73,11 +73,11 @@ func (h *hub) hello(t *testing.T, c Caller, instance string, runs ...string) Hel
 // claim claims id for haCaller at attempt and returns its token.
 func (h *hub) claim(t *testing.T, id string, attempt int64) string {
 	t.Helper()
-	_, token, err := h.svc.Claim(context.Background(), haCaller, id, attempt, haInst)
+	co, err := h.svc.Claim(context.Background(), haCaller, id, attempt, haInst, false)
 	if err != nil {
 		t.Fatalf("claim %s: %v", id, err)
 	}
-	return token
+	return co.RunToken
 }
 
 func (h *hub) req(t *testing.T, id string) Request {
@@ -159,7 +159,7 @@ func TestRequestLoopOverHTTP(t *testing.T) {
 
 	pr := ha.do(http.MethodPost, "/api/peer/result", map[string]any{"request_id": "r1", "attempt": 1, "instance": haInst, "outcome": "done", "summary": "3 add-ons"})
 	var ack resultAckJSON
-	if pr.status != http.StatusOK || json.Unmarshal(pr.body, &ack) != nil || ack.Discarded || ack.Request.State != ReqDone {
+	if pr.status != http.StatusOK || json.Unmarshal(pr.body, &ack) != nil || ack.Discarded || ack.Request.State != ReqIdle || ack.Request.LastTurnOutcome == nil || *ack.Request.LastTurnOutcome != TurnDone {
 		t.Fatalf("result: %d %s", pr.status, pr.body)
 	}
 	f, _ = labStream.next()
@@ -171,8 +171,8 @@ func TestRequestLoopOverHTTP(t *testing.T) {
 
 	wr := lab.do(http.MethodGet, "/api/peer/requests/r1", nil)
 	var got requestJSON
-	if wr.status != http.StatusOK || json.Unmarshal(wr.body, &got) != nil || got.State != ReqDone ||
-		*got.Summary != "3 add-ons" || got.ExpiresAt != nil {
+	if wr.status != http.StatusOK || json.Unmarshal(wr.body, &got) != nil || got.State != ReqIdle ||
+		*got.Summary != "3 add-ons" || got.ExpiresAt != nil || len(got.Messages) != 2 {
 		t.Fatalf("request: %d %s", wr.status, wr.body)
 	}
 	if r := h.as(t, statusOnly).do(http.MethodGet, "/api/peer/requests/r1", nil); r.status != http.StatusForbidden {
@@ -206,12 +206,12 @@ func TestWatchRequestReturnsAtTheTransition(t *testing.T) {
 		done <- last
 	}()
 	<-started
-	if _, _, err := h.svc.PostResult(context.Background(), haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, State: ReqFailed, Reason: FailNoOutput}); err != nil {
+	if _, _, err := h.svc.PostResult(context.Background(), haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, Outcome: TurnFailed, Reason: FailNoOutput}); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case r := <-done:
-		if r.State != ReqFailed || r.Reason != FailNoOutput {
+		if r.State != ReqIdle || r.LastTurnOutcome != TurnFailed || r.Reason != FailNoOutput {
 			t.Fatalf("watch = %+v", r)
 		}
 	case <-time.After(3 * time.Second):
@@ -254,10 +254,11 @@ func TestOtherHostCannotTouchRequest(t *testing.T) {
 	h.hello(t, homelab, "lab-1")
 	h.request(t, "q", "homelab")
 	h.request(t, "r", "homelab")
-	_, token, err := h.svc.Claim(ctx, homelab, "r", 0, "lab-1")
+	co, err := h.svc.Claim(ctx, homelab, "r", 0, "lab-1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	token := co.RunToken
 	before := []Request{h.req(t, "q"), h.req(t, "r")}
 	laptop := h.as(t, statusOnly)
 	for name, r := range map[string]reply{
@@ -270,7 +271,7 @@ func TestOtherHostCannotTouchRequest(t *testing.T) {
 		}
 	}
 	// Home Assistant may post results, but not for homelab's request.
-	if _, _, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r", Instance: "lab-1", Attempt: 1, State: ReqDone}); !errors.Is(err, ErrNotPermitted) {
+	if _, _, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r", Instance: "lab-1", Attempt: 1, Outcome: TurnDone}); !errors.Is(err, ErrNotPermitted) {
 		t.Errorf("ha result for a homelab request: %v", err)
 	}
 	after := []Request{h.req(t, "q"), h.req(t, "r")}
@@ -297,9 +298,9 @@ func TestConcurrentClaimsOneWins(t *testing.T) {
 	var tokens []string
 	for range 8 {
 		wg.Go(func() {
-			if _, tok, err := h.svc.Claim(ctx, haCaller, "r1", 0, haInst); err == nil {
+			if co, err := h.svc.Claim(ctx, haCaller, "r1", 0, haInst, false); err == nil {
 				mu.Lock()
-				tokens = append(tokens, tok)
+				tokens = append(tokens, co.RunToken)
 				mu.Unlock()
 			} else if !errors.Is(err, ErrNotClaimable) {
 				t.Error(err)
@@ -317,7 +318,7 @@ func TestConcurrentClaimsOneWins(t *testing.T) {
 	if _, err := h.svc.Hello(ctx, haCaller, HelloIn{Instance: "ha-2", StartedAt: t0.Add(time.Second), Runs: []string{"r1"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.svc.Claim(ctx, haCaller, "r2", 0, haInst); !errors.Is(err, ErrSuperseded) {
+	if _, err := h.svc.Claim(ctx, haCaller, "r2", 0, haInst, false); !errors.Is(err, ErrSuperseded) {
 		t.Fatalf("claim by a replaced instance: %v", err)
 	}
 }
@@ -351,7 +352,7 @@ func TestOneRunPerHost(t *testing.T) {
 		seen[rf.ID] = true
 	}
 	h.claim(t, "r1", 0)
-	if _, _, err := h.svc.Claim(ctx, haCaller, "r2", 0, haInst); !errors.Is(err, ErrBusy) {
+	if _, err := h.svc.Claim(ctx, haCaller, "r2", 0, haInst, false); !errors.Is(err, ErrBusy) {
 		t.Fatalf("second claim: %v, want busy", err)
 	}
 	// Busy requeues it; a concurrent push may already have marked it
@@ -359,7 +360,7 @@ func TestOneRunPerHost(t *testing.T) {
 	if r := h.req(t, "r2"); r.State != ReqWaiting && r.State != ReqDelivered {
 		t.Fatalf("second request %s, want waiting or delivered", r.State)
 	}
-	if _, _, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, State: ReqDone}); err != nil {
+	if _, _, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, Outcome: TurnDone}); err != nil {
 		t.Fatal(err)
 	}
 	// Request frames may repeat (an early live push can duplicate the
@@ -431,7 +432,7 @@ func TestFinishIsOneTransaction(t *testing.T) {
 	h, clk := reqHub(t)
 	h.request(t, "r1", "homeassistant")
 	// A message already holding the result's id makes its insert fail.
-	if _, err := h.svc.Send(ctx, haCaller, Send{ID: resultMessageID("r1"), Kind: KindStatus, Target: "homelab", Phase: "info"}); err != nil {
+	if _, err := h.svc.Send(ctx, haCaller, Send{ID: resultMessageID("r1", 2), Kind: KindStatus, Target: "homelab", Phase: "info"}); err != nil {
 		t.Fatal(err)
 	}
 	clk.set(t0.Add(QueueTTL + time.Minute))
@@ -471,8 +472,8 @@ func TestSweepExpiresOnlyDueRequests(t *testing.T) {
 		t.Fatalf("sweep: %d %v", n, err)
 	}
 	for _, id := range []string{"waiting", "delivered", "approved", "parked"} {
-		if r := h.req(t, id); r.State != ReqExpired {
-			t.Errorf("%s: %s, want expired", id, r.State)
+		if r := h.req(t, id); r.State != ReqIdle || r.LastTurnOutcome != TurnExpired {
+			t.Errorf("%s: %s/%s, want idle/expired", id, r.State, r.LastTurnOutcome)
 		}
 	}
 	if r := h.req(t, "young"); r.State != ReqWaiting {
@@ -520,7 +521,7 @@ var (
 	}}
 	wClaim = writer{"claim", func(ctx context.Context, h *hub, id string, _ time.Time, _ string) bool {
 		r, _, _ := h.svc.st.Request(ctx, id)
-		_, _, err := h.svc.Claim(ctx, haCaller, id, r.Attempt, haInst)
+		_, err := h.svc.Claim(ctx, haCaller, id, r.Attempt, haInst, false)
 		return err == nil
 	}}
 	wHello = writer{"hello", func(ctx context.Context, h *hub, _ string, _ time.Time, _ string) bool {
@@ -532,7 +533,7 @@ var (
 		return err == nil && r.State == ReqParked
 	}}
 	wResult = writer{"result", func(ctx context.Context, h *hub, id string, _ time.Time, _ string) bool {
-		_, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: id, Instance: haInst, Attempt: 1, State: ReqDone})
+		_, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: id, Instance: haInst, Attempt: 1, Outcome: TurnDone})
 		return err == nil && !discarded
 	}}
 )
@@ -632,7 +633,7 @@ func raceWriters(t *testing.T, h *hub, clk *clock, id string, state RequestState
 	}
 	r := h.req(t, id)
 	want := 0
-	if r.State.Terminal() {
+	if r.State == ReqIdle || r.State.Terminal() {
 		want = 1
 	}
 	if ms := h.results(t, id); len(ms) != want {
@@ -673,8 +674,8 @@ func TestGateUnverifiedHelloFailsQueuedRequests(t *testing.T) {
 	}
 	failed := func(id string) {
 		t.Helper()
-		if r := h.req(t, id); r.State != ReqFailed || r.Reason != FailGateUnverified {
-			t.Fatalf("%s: %s %s, want failed gate_unverified", id, r.State, r.Reason)
+		if r := h.req(t, id); r.State != ReqIdle || r.LastTurnOutcome != TurnFailed || r.Reason != FailGateUnverified {
+			t.Fatalf("%s: %s/%s %s, want idle/failed gate_unverified", id, r.State, r.LastTurnOutcome, r.Reason)
 		}
 		if ms := h.results(t, id); len(ms) != 1 || ms[0].Target != "homelab" || ms[0].Body != "failed: gate_unverified" {
 			t.Fatalf("%s results: %+v", id, ms)
@@ -713,7 +714,7 @@ type stubPrompter struct {
 	withdrawn []string
 }
 
-func (p *stubPrompter) SendPrompt(_ context.Context, r Request) (string, error) {
+func (p *stubPrompter) SendPrompt(_ context.Context, r Request, _ []ThreadMessage) (string, error) {
 	return "prompt-" + r.ID, nil
 }
 
@@ -751,7 +752,10 @@ func TestCancelWithdrawsPromptAndRacesPostResult(t *testing.T) {
 		t.Fatalf("withdrawn = %v, want [r-park:prompt-r-park:cancelled]", got)
 	}
 
-	// Concurrent Cancel vs PostResult race: exactly one wins, 1 result message.
+	// Concurrent Cancel vs PostResult race: if Cancel runs first, PostResult
+	// is discarded (0 results); if PostResult runs first (running -> idle),
+	// Cancel still closes the open thread (1 result). Either way the thread
+	// ends cancelled.
 	h.request(t, "r-race", "homeassistant")
 	_ = h.claim(t, "r-race", 0)
 	var cancelWon, resultWon bool
@@ -765,16 +769,20 @@ func TestCancelWithdrawsPromptAndRacesPostResult(t *testing.T) {
 	wg.Go(func() {
 		<-start
 		_, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{
-			ID: "r-race", Instance: haInst, Attempt: 1, State: ReqDone, Summary: "ok",
+			ID: "r-race", Instance: haInst, Attempt: 1, Outcome: TurnDone, Summary: "ok",
 		})
 		resultWon = err == nil && !discarded
 	})
 	close(start)
 	wg.Wait()
-	if cancelWon == resultWon {
-		t.Fatalf("race: cancelWon=%v resultWon=%v, want exactly one winner", cancelWon, resultWon)
+	if !cancelWon || h.req(t, "r-race").State != ReqCancelled {
+		t.Fatalf("race: cancelWon=%v resultWon=%v state=%s", cancelWon, resultWon, h.req(t, "r-race").State)
 	}
-	if ms := h.results(t, "r-race"); len(ms) != 1 {
-		t.Fatalf("expected 1 result message, got %d", len(ms))
+	wantResults := 0
+	if resultWon {
+		wantResults = 1
+	}
+	if ms := h.results(t, "r-race"); len(ms) != wantResults {
+		t.Fatalf("expected %d result message(s) (resultWon=%v), got %d", wantResults, resultWon, len(ms))
 	}
 }

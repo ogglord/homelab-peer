@@ -229,7 +229,7 @@ func (l *Launcher) Run(ctx context.Context, spec RunSpec) Outcome {
 	cmd := exec.Command(claude, args...)
 	cmd.Dir = dir
 	if !resume {
-		cmd.Stdin = strings.NewReader(spec.Text)
+		cmd.Stdin = strings.NewReader(env.InitialPrompt(spec.Text))
 	}
 	var stdout, stderr capped
 	stdout.max, stderr.max = 8<<20, 16<<10
@@ -307,9 +307,19 @@ wait:
 	return o
 }
 
-// Forget deletes the Claude session of request id's runs in dir (the
+// HasSession reports whether a local Claude transcript exists for thread id
+// running in dir.
+func (l *Launcher) HasSession(dir, id string) bool {
+	if dir == "" {
+		dir = l.Dir
+	}
+	_, err := os.Stat(TranscriptPath(claudeConfigDir(runEnviron(l.Env)), dir, SessionUUID(id)))
+	return err == nil
+}
+
+// Forget deletes the Claude session of thread id's runs in dir (the
 // transcript, which holds every value the run was handed, with it), once
-// the request has ended.
+// the thread has ended.
 func (l *Launcher) Forget(dir, id string) error {
 	if dir == "" {
 		dir = l.Dir

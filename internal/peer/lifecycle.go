@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ogglord/homelab-peer/internal/hemma"
@@ -14,18 +15,21 @@ import (
 type transitionName string
 
 const (
-	trSend       transitionName = "send"
-	trDeliver    transitionName = "deliver"
-	trRequeue    transitionName = "requeue"
-	trClaim      transitionName = "claim"
-	trPark       transitionName = "park"
-	trResult     transitionName = "result"
-	trLose       transitionName = "lose"
-	trRejectGate transitionName = "reject_gate"
-	trApprove    transitionName = "approve"
-	trDeny       transitionName = "deny"
-	trCancel     transitionName = "cancel"
-	trExpire     transitionName = "expire"
+	trSend         transitionName = "send"
+	trDeliver      transitionName = "deliver"
+	trRequeue      transitionName = "requeue"
+	trClaim        transitionName = "claim"
+	trPark         transitionName = "park"
+	trResult       transitionName = "result"
+	trLose         transitionName = "lose"
+	trRejectGate   transitionName = "reject_gate"
+	trApprove      transitionName = "approve"
+	trDeny         transitionName = "deny"
+	trExpireTurn   transitionName = "expire_turn"
+	trReply        transitionName = "reply"
+	trClose        transitionName = "close"
+	trCancel       transitionName = "cancel"
+	trExpireThread transitionName = "expire_thread"
 )
 
 type transitionDef struct {
@@ -34,7 +38,7 @@ type transitionDef struct {
 	to   []RequestState
 }
 
-// lifecycleTable is the single source of truth for request states and every
+// lifecycleTable is the single source of truth for thread states and every
 // transition between them. Terminal/ended states, open states, valid query
 // states, PrunePeerRequests, ClearPeerRequestGrants and every compare-and-set
 // from-list read this table.
@@ -44,13 +48,16 @@ var lifecycleTable = []transitionDef{
 	{trRequeue, []RequestState{ReqDelivered}, []RequestState{ReqWaiting, ReqApproved}},
 	{trClaim, []RequestState{ReqWaiting, ReqDelivered, ReqApproved}, []RequestState{ReqRunning}},
 	{trPark, []RequestState{ReqRunning}, []RequestState{ReqParked}},
-	{trResult, []RequestState{ReqRunning}, []RequestState{ReqDone, ReqFailed}},
-	{trLose, []RequestState{ReqRunning}, []RequestState{ReqFailed}},
-	{trRejectGate, []RequestState{ReqWaiting, ReqDelivered}, []RequestState{ReqFailed}},
+	{trResult, []RequestState{ReqRunning}, []RequestState{ReqIdle, ReqWaiting, ReqClosed}},
+	{trLose, []RequestState{ReqRunning}, []RequestState{ReqIdle, ReqWaiting, ReqClosed}},
+	{trRejectGate, []RequestState{ReqWaiting, ReqDelivered}, []RequestState{ReqIdle, ReqClosed}},
 	{trApprove, []RequestState{ReqParked}, []RequestState{ReqApproved}},
-	{trDeny, []RequestState{ReqParked}, []RequestState{ReqDenied}},
-	{trCancel, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved}, []RequestState{ReqCancelled}},
-	{trExpire, []RequestState{ReqWaiting, ReqDelivered, ReqParked, ReqApproved}, []RequestState{ReqExpired}},
+	{trDeny, []RequestState{ReqParked}, []RequestState{ReqIdle, ReqWaiting, ReqClosed}},
+	{trExpireTurn, []RequestState{ReqWaiting, ReqDelivered, ReqParked, ReqApproved}, []RequestState{ReqIdle, ReqClosed}},
+	{trReply, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved}},
+	{trClose, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqClosed}},
+	{trCancel, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqCancelled}},
+	{trExpireThread, []RequestState{ReqWaiting, ReqDelivered, ReqRunning, ReqParked, ReqApproved, ReqIdle}, []RequestState{ReqExpired}},
 }
 
 var (
@@ -96,14 +103,14 @@ func init() {
 
 func fromStates(name transitionName) []RequestState { return transitionByName[name].from }
 
-// AllStates returns every request state named in the transition table.
+// AllStates returns every thread state named in the transition table.
 func AllStates() []string { return stateStrings(allStates) }
 
-// EndedStates returns every ended (terminal) request state: states that no
-// transition leaves.
+// EndedStates returns every ended (terminal) thread state: states that no
+// transition leaves (closed, cancelled, expired).
 func EndedStates() []string { return stateStrings(endedStates) }
 
-// OpenStates returns every non-ended request state: states that at least one
+// OpenStates returns every non-ended thread state: states that at least one
 // transition leaves.
 func OpenStates() []string { return stateStrings(openStates) }
 
@@ -115,7 +122,7 @@ func stateStrings(ss []RequestState) []string {
 	return out
 }
 
-// Terminal reports whether s is an ended state.
+// Terminal reports whether s is an ended thread state.
 func (s RequestState) Terminal() bool { return endedStateSet[s] }
 
 func (s RequestState) valid() bool { return validStateSet[s] }
@@ -125,26 +132,29 @@ func (s RequestState) claimable() bool { return slices.Contains(fromStates(trCla
 // transitionReport records what actually changed in one transition so
 // applyEffects derives after-effects from the outcome rather than the guard.
 type transitionReport struct {
-	from      RequestState
-	to        RequestState
-	req       Request
-	usageOnly bool // listener park report added usage to an already-parked request
+	from        RequestState
+	to          RequestState
+	req         Request
+	turnOutcome TurnOutcome
+	usageOnly   bool // listener park report added usage to an already-parked thread
 }
 
 // applyEffects runs the after-effects of one transition from what changed:
 //
-//   - left running: wake waiters, push the host's queue
-//   - entered approved: wake waiters, push the host's queue
+//   - left running, entered approved, or entered waiting (new turn): wake
+//     waiters, push the host's queue
 //   - entered parked: prompt the phone
-//   - left parked without a decision: withdraw the prompt with the reason
-//   - entered cancelled: notify the target's stream to drop or stop it
+//   - left parked without a phone decision (closed/cancelled/expired/turn expired):
+//     withdraw the prompt with the reason
+//   - entered any ended state (closed/cancelled/expired): notify the target's
+//     stream to stop a run and clean up its worktree/session
 //   - anything else: wake waiters
 func (s *Service) applyEffects(ctx context.Context, rep transitionReport) {
 	s.changed(rep.req.ID)
 	if rep.usageOnly {
 		return
 	}
-	if rep.from == ReqRunning || rep.to == ReqApproved {
+	if rep.from == ReqRunning || rep.to == ReqApproved || (rep.to == ReqWaiting && rep.from != ReqWaiting) {
 		s.pushQueued(ctx, rep.req.Target)
 	}
 	if rep.to == ReqParked {
@@ -153,14 +163,16 @@ func (s *Service) applyEffects(ctx context.Context, rep transitionReport) {
 		s.prompt(context.WithoutCancel(ctx), rep.req)
 	}
 	if rep.from == ReqParked {
-		switch rep.to {
-		case ReqCancelled:
+		switch {
+		case rep.to == ReqClosed && rep.turnOutcome == TurnExpired:
+			s.withdraw(ctx, rep.req, WithdrawExpired)
+		case rep.to == ReqClosed || rep.to == ReqCancelled:
 			s.withdraw(ctx, rep.req, WithdrawCancelled)
-		case ReqExpired:
+		case rep.to == ReqExpired || rep.turnOutcome == TurnExpired:
 			s.withdraw(ctx, rep.req, WithdrawExpired)
 		}
 	}
-	if rep.to == ReqCancelled {
+	if rep.to.Terminal() {
 		s.broker.publishCancel(rep.req.Target, rep.req.ID)
 	}
 }
@@ -183,15 +195,18 @@ func guardRun(r Request, ok bool, host string, attempt int64, instance string) e
 	return nil
 }
 
-// transitionClaim runs waiting|delivered|approved -> running. If the request
-// is claimable but the host already has a running request, delivered requests
-// for that host are requeued and ErrBusy is returned.
-func (s *Service) transitionClaim(ctx context.Context, c ClaimSpec) (transitionReport, error) {
+// transitionClaim runs waiting|delivered|approved -> running. Consumes any
+// per-claim authorization (authorized_step_hash, authorized_limit), marks
+// undelivered starter messages delivered, and returns new_messages (and full
+// history when !c.HasSession). If claimable but busy, requeues delivered turns
+// and returns ErrBusy.
+func (s *Service) transitionClaim(ctx context.Context, c ClaimSpec) (ClaimOut, error) {
 	from := fromStates(trClaim)
 	var rep transitionReport
+	var out ClaimOut
 	var refused error
 	err := s.st.tx(ctx, func(q *store.Queries) error {
-		rep, refused = transitionReport{}, nil
+		rep, out, refused = transitionReport{}, ClaimOut{}, nil
 		r, ok, err := getRequest(ctx, q, c.ID)
 		switch {
 		case err != nil:
@@ -222,38 +237,101 @@ func (s *Service) transitionClaim(ctx context.Context, c ClaimSpec) (transitionR
 			refused = ErrNotClaimable
 			return nil
 		}
+		isApprovalResume := r.AuthorizedStepHash != "" || r.AuthorizedLimit
+		// Read unseen starter messages before marking them delivered — except
+		// on an approval resume, which only resumes the parked step/limit and
+		// leaves any post-park reply queued for the next turn.
+		var newMsgs []ThreadMessage
+		if !isApprovalResume {
+			newMsgs, err = listUndeliveredStarterTx(ctx, q, c.ID)
+			if err != nil {
+				return err
+			}
+		}
 		deadline := c.Now.Add(time.Duration(r.RemainingSeconds())*time.Second + c.Grace)
 		won, err := claimRowTx(ctx, q, from, c, deadline)
 		if err != nil {
 			return err
 		}
 		if won {
+			if !isApprovalResume {
+				if _, err := q.MarkStarterMessagesDelivered(ctx, store.MarkStarterMessagesDeliveredParams{
+					Now: msp(c.Now), ThreadID: c.ID,
+				}); err != nil {
+					return err
+				}
+				for i := range newMsgs {
+					newMsgs[i].DeliveredAt = c.Now
+				}
+			}
+			var history []ThreadMessage
+			if !c.HasSession {
+				if isApprovalResume && r.ParkedSeq > 0 {
+					history, err = listThreadMessagesUpToTx(ctx, q, c.ID, r.ParkedSeq)
+				} else {
+					history, err = listThreadMessagesTx(ctx, q, c.ID)
+				}
+				if err != nil {
+					return err
+				}
+			}
 			updated, _, err := getRequest(ctx, q, c.ID)
 			if err != nil {
 				return err
 			}
+			out = ClaimOut{
+				Request:          updated,
+				ApprovedStepHash: r.AuthorizedStepHash,
+				LimitApproved:    r.AuthorizedLimit,
+				NewMessages:      newMsgs,
+				History:          history,
+			}
+			if r.AuthorizedStepHash != "" {
+				out.ApprovedStepText = r.Step
+			}
+			// If the prior turn ended with an operator deny and we are now
+			// starting a new turn, hand the deny reason and blocked step to the
+			// listener so a resumed Claude session knows why the prior run stopped.
+			if r.AuthorizedStepHash == "" && !r.AuthorizedLimit && r.LastTurnOutcome == TurnDenied && len(newMsgs) > 0 {
+				allMsgs := history
+				if len(allMsgs) == 0 {
+					if allMsgs, err = listThreadMessagesTx(ctx, q, c.ID); err != nil {
+						return err
+					}
+				}
+				out.DeniedStep = r.Step
+				out.DeniedReason = "the operator denied the parked step"
+				for i := len(allMsgs) - 1; i >= 0; i-- {
+					if allMsgs[i].Side == SideTarget && allMsgs[i].TurnOutcome == TurnDenied {
+						if comment, ok := strings.CutPrefix(allMsgs[i].Text, "denied\n"); ok && comment != "" {
+							out.DeniedReason = comment
+						}
+						break
+					}
+				}
+			}
 			rep = transitionReport{from: r.State, to: ReqRunning, req: updated}
 			return nil
 		}
-		// Claimable at this attempt, so another request is already running on
-		// the host: return delivered requests to the queue so they push again
+		// Claimable at this attempt, so another thread is already running on
+		// the host: return delivered turns to the queue so they push again
 		// when that run ends.
 		refused = ErrBusy
 		_, err = requeueRowsTx(ctx, q, fromStates(trRequeue), c.Host, c.Now, c.Now)
 		return err
 	})
 	if err != nil {
-		return transitionReport{}, err
+		return ClaimOut{}, err
 	}
 	if refused != nil {
-		return transitionReport{}, refused
+		return ClaimOut{}, refused
 	}
 	s.applyEffects(ctx, rep)
-	return rep, nil
+	return out, nil
 }
 
 // transitionPark runs running -> parked, or records usage on an already-parked
-// request when the listener reports cost after the run's hook parked it.
+// thread when the listener reports cost after the run's hook parked it.
 func (s *Service) transitionPark(ctx context.Context, p ParkSpec) (transitionReport, error) {
 	from := fromStates(trPark)
 	var rep transitionReport
@@ -292,7 +370,14 @@ func (s *Service) transitionPark(ctx context.Context, p ParkSpec) (transitionRep
 			if p.Kind == ParkLimit {
 				fp = limitFingerprint(r.ApprovalCycles + 1)
 			}
-			won, err := parkRowTx(ctx, q, from, p, fp)
+			parkedSeq, err := q.MaxThreadMessageSeq(ctx, p.ID)
+			if err != nil {
+				return err
+			}
+			if parkedSeq < 1 {
+				parkedSeq = 1
+			}
+			won, err := parkRowTx(ctx, q, from, p, fp, parkedSeq)
 			if err != nil {
 				return err
 			}
@@ -317,9 +402,9 @@ func (s *Service) transitionPark(ctx context.Context, p ParkSpec) (transitionRep
 	return rep, nil
 }
 
-// transitionResult runs running -> done|failed for a listener's result. If the
-// request is no longer running, the result is discarded and the current row is
-// returned.
+// transitionResult runs running -> idle|waiting|closed for a listener's turn
+// result. If the thread is no longer running, the result is discarded and the
+// current row is returned.
 func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request, bool, error) {
 	from := fromStates(trResult)
 	var rep transitionReport
@@ -337,7 +422,7 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 			gerr := guardRun(r, ok, rs.Host, rs.Attempt, rs.Instance)
 			switch {
 			case errors.Is(gerr, ErrNotRunning):
-				// Ended, parked or re-queued: the result changes nothing.
+				// Ended, idle, parked or re-queued: the result changes nothing.
 				out, discarded = r, true
 				return nil
 			case gerr != nil:
@@ -347,9 +432,9 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 			if err := addUsageTx(ctx, q, r.ID, rs.SpentUSD, rs.UsedSeconds); err != nil {
 				return err
 			}
-			spec := runFinish(r, rs.State, rs.Reason, rs.Now)
+			spec := runTurnEnd(r, rs.Outcome, rs.Reason, rs.Now)
 			spec.Summary = rs.Summary
-			won, updated, m, err := finishRowTx(ctx, q, from, spec)
+			won, updated, m, err := endTurnRowTx(ctx, q, from, r, spec)
 			if err != nil {
 				return err
 			}
@@ -357,7 +442,7 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 				return errors.New("peer: result finish lost its own transaction")
 			}
 			out, msg = updated, m
-			rep = transitionReport{from: r.State, to: rs.State, req: updated}
+			rep = transitionReport{from: r.State, to: updated.State, req: updated, turnOutcome: rs.Outcome}
 			return nil
 		})
 		return msg, err
@@ -374,10 +459,92 @@ func (s *Service) transitionResult(ctx context.Context, rs ResultSpec) (Request,
 	return out, discarded, nil
 }
 
+// transitionReply appends a starter message to an open thread. If the thread
+// is idle, it transitions idle -> waiting and pushes to the target's queue.
+func (s *Service) transitionReply(ctx context.Context, host, id, text, runParent string, now time.Time) (Request, ThreadMessage, error) {
+	from := fromStates(trReply)
+	var rep transitionReport
+	var out Request
+	var tm ThreadMessage
+	var refused error
+	err := s.st.tx(ctx, func(q *store.Queries) error {
+		rep, out, tm, refused = transitionReport{}, Request{}, ThreadMessage{}, nil
+		r, ok, err := getRequest(ctx, q, id)
+		switch {
+		case err != nil:
+			return err
+		case !ok:
+			refused = ErrUnknownRequest
+			return nil
+		case r.ParentID != "":
+			if runParent == "" || runParent != r.ParentID {
+				refused = ErrNotPermitted
+				return nil
+			}
+		case runParent != "" || r.Sender != host:
+			refused = ErrNotPermitted
+			return nil
+		case !slices.Contains(from, r.State):
+			refused = ErrAlreadyTerminal
+			return nil
+		}
+		if err := validGrantedReplyText(r, text); err != nil {
+			refused = err
+			return nil
+		}
+		maxSeq, err := q.MaxThreadMessageSeq(ctx, id)
+		if err != nil {
+			return err
+		}
+		if maxSeq >= maxThreadMessages {
+			refused = ErrThreadFull
+			return nil
+		}
+		nextSeq := maxSeq + 1
+		tm = ThreadMessage{
+			ThreadID: id, Seq: nextSeq, Side: SideStarter, Text: text, CreatedAt: now,
+		}
+		if err := insertThreadMessageTx(ctx, q, tm); err != nil {
+			return err
+		}
+		if r.State == ReqIdle {
+			n, err := q.WakePeerThread(ctx, store.WakePeerThreadParams{
+				DeadlineAt: msp(now.Add(QueueTTL)), Now: now.UnixMilli(), ID: id,
+			})
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errors.New("peer: wake thread lost its own transaction")
+			}
+		} else {
+			if err := q.TouchPeerThread(ctx, store.TouchPeerThreadParams{Now: now.UnixMilli(), ID: id}); err != nil {
+				return err
+			}
+		}
+		updated, _, err := getRequest(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		out = updated
+		rep = transitionReport{from: r.State, to: updated.State, req: updated}
+		return nil
+	})
+	if err != nil {
+		return Request{}, ThreadMessage{}, err
+	}
+	if refused != nil {
+		return Request{}, ThreadMessage{}, refused
+	}
+	s.applyEffects(ctx, rep)
+	return out, tm, nil
+}
+
 // transitionDecide verifies a signed decision against the enrolled approver
-// and runs parked -> approved (trApprove) or parked -> denied (trDeny) in one
-// transaction. An exact replay of the row's last applied decision returns
-// (r, true, nil) without writing or firing after-effects.
+// and runs parked -> approved (trApprove) or parked -> idle|waiting|closed
+// (trDeny) in one transaction. An exact replay of the row's last applied
+// decision returns (r, true, nil) without writing or firing after-effects.
+// Deny stops only the current turn and does NOT clear a whole-thread grant.
 func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now time.Time) (Request, bool, error) {
 	var rep transitionReport
 	var out Request
@@ -404,12 +571,12 @@ func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now ti
 			scope := hemma.ScopeStep
 			switch d.Scope {
 			case "", hemma.ScopeStep:
-			case hemma.ScopeRequest:
+			case hemma.ScopeThread:
 				if d.Decision != hemma.DecisionApprove {
 					refused = RefusedBadScope
 					return nil
 				}
-				scope = hemma.ScopeRequest
+				scope = hemma.ScopeThread
 			default:
 				refused = RefusedBadScope
 				return nil
@@ -423,6 +590,7 @@ func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now ti
 			}
 
 			var r Request
+			var msgs []ThreadMessage
 			if scope == hemma.ScopeStep {
 				signed := hemma.SignedText(d.Request, d.Round, d.Fingerprint, d.Decision, d.ExpiresAt)
 				if hemma.Verify(a.PublicKey, signed, d.Signature) != nil {
@@ -448,8 +616,12 @@ func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now ti
 					refused = RefusedUnknown
 					return nil
 				}
-				content := hemma.RequestContentHash(r.ID, r.Sender, r.Target, r.Text)
-				signed := hemma.SignedTextRequest(d.Request, d.Round, d.Fingerprint, content, d.ExpiresAt)
+				msgs, err = listThreadMessagesUpToTx(ctx, q, r.ID, r.ParkedSeq)
+				if err != nil {
+					return err
+				}
+				content := hemma.ThreadContentHash(r.ID, r.Sender, r.Target, toHemmaMsgs(msgs, r.ParkedSeq))
+				signed := hemma.SignedTextThread(d.Request, d.Round, d.Fingerprint, content, d.ExpiresAt)
 				if hemma.Verify(a.PublicKey, signed, d.Signature) != nil {
 					refused = RefusedBadSignature
 					return nil
@@ -471,17 +643,21 @@ func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now ti
 			case r.ApprovalCycles != d.Round || r.Fingerprint == "" || r.Fingerprint != d.Fingerprint:
 				refused = RefusedStale
 				return nil
-			case !now.Before(time.Unix(d.ExpiresAt, 0)) || !now.Before(r.DeadlineAt):
+			case !now.Before(time.Unix(d.ExpiresAt, 0)) || !now.Before(r.DeadlineAt) || (!r.ClosesAt.IsZero() && !now.Before(r.ClosesAt)):
 				refused = RefusedExpired
 				return nil
-			case scope == hemma.ScopeRequest && !WholeRequestOffered(r):
+			case scope == hemma.ScopeThread && !WholeThreadOffered(r, msgs):
 				refused = RefusedScope
 				return nil
 			}
 
 			if d.Decision == hemma.DecisionDeny {
-				won, _, m, err := finishRowTx(ctx, q, fromStates(trDeny), FinishSpec{
-					ID: r.ID, To: ReqDenied, Now: now,
+				var summary string
+				if c := hemma.SanitizeDenyComment(d.Comment); c != "" {
+					summary = OwnerDenyComment(c)
+				}
+				won, _, m, err := endTurnRowTx(ctx, q, fromStates(trDeny), r, TurnEndSpec{
+					ID: r.ID, Outcome: TurnDenied, Summary: summary, Now: now,
 				})
 				if err != nil {
 					return err
@@ -497,7 +673,7 @@ func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now ti
 					return err
 				}
 				out, msg = updated, m
-				rep = transitionReport{from: r.State, to: ReqDenied, req: updated}
+				rep = transitionReport{from: r.State, to: updated.State, req: updated, turnOutcome: TurnDenied}
 				return nil
 			}
 
@@ -513,7 +689,7 @@ func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now ti
 			if !won {
 				return errors.New("peer: approve lost its own transaction")
 			}
-			if scope == hemma.ScopeRequest {
+			if scope == hemma.ScopeThread {
 				if won, err = grantRowTx(ctx, q, r.ID, r.ApprovalCycles); err != nil {
 					return err
 				}
@@ -547,50 +723,45 @@ func (s *Service) transitionDecide(ctx context.Context, d hemma.Decision, now ti
 	return out, false, nil
 }
 
-// transitionCancel runs open -> cancelled in one transaction. Cancelling an
-// already-cancelled request is idempotent; cancelling a request in another
+// transitionClose runs open -> closed|cancelled in one transaction. host is
+// required for starter-initiated close/cancel and empty for owner-initiated
+// cancel on the page. Repeating the same ended state is idempotent; another
 // ended state returns ErrAlreadyTerminal.
-func (s *Service) transitionCancel(ctx context.Context, host, id string, now time.Time) (Request, RequestState, bool, error) {
-	from := fromStates(trCancel)
+func (s *Service) transitionClose(ctx context.Context, tr transitionName, host, id string, to RequestState, closedReason string, now time.Time) (Request, RequestState, bool, error) {
+	from := fromStates(tr)
 	var rep transitionReport
 	var out Request
 	var changed bool
 	var refused error
-	err := s.publishing(func() (*Message, error) {
-		var msg *Message
-		err := s.st.tx(ctx, func(q *store.Queries) error {
-			rep, out, msg, changed, refused = transitionReport{}, Request{}, nil, false, nil
-			r, ok, err := getRequest(ctx, q, id)
-			switch {
-			case err != nil:
-				return err
-			case !ok:
-				refused = ErrUnknownRequest
-				return nil
-			case r.Sender != host:
-				refused = ErrNotPermitted
-				return nil
-			case r.State == ReqCancelled:
-				out = r
-				return nil
-			case !slices.Contains(from, r.State):
-				refused = ErrAlreadyTerminal
-				return nil
-			}
-			won, updated, m, err := finishRowTx(ctx, q, from, FinishSpec{
-				ID: id, To: ReqCancelled, Now: now,
-			})
-			if err != nil {
-				return err
-			}
-			if !won {
-				return errors.New("peer: cancel lost its own transaction")
-			}
-			out, msg, changed = updated, m, true
-			rep = transitionReport{from: r.State, to: ReqCancelled, req: updated}
+	err := s.st.tx(ctx, func(q *store.Queries) error {
+		rep, out, changed, refused = transitionReport{}, Request{}, false, nil
+		r, ok, err := getRequest(ctx, q, id)
+		switch {
+		case err != nil:
+			return err
+		case !ok:
+			refused = ErrUnknownRequest
 			return nil
-		})
-		return msg, err
+		case host != "" && r.Sender != host:
+			refused = ErrNotPermitted
+			return nil
+		case r.State == to:
+			out = r
+			return nil
+		case !slices.Contains(from, r.State):
+			refused = ErrAlreadyTerminal
+			return nil
+		}
+		won, updated, err := closeRowTx(ctx, q, from, id, to, closedReason, nil, now)
+		if err != nil {
+			return err
+		}
+		if !won {
+			return errors.New("peer: close lost its own transaction")
+		}
+		out, changed = updated, true
+		rep = transitionReport{from: r.State, to: to, req: updated}
+		return nil
 	})
 	if err != nil {
 		return Request{}, "", false, err
@@ -604,11 +775,44 @@ func (s *Service) transitionCancel(ctx context.Context, host, id string, now tim
 	return out, rep.from, changed, nil
 }
 
-// transitionFinish runs a hub-initiated ended transition (trLose, trExpire,
-// trRejectGate) in one transaction: read, guard against the table's
-// from-states and spec guards, compare-and-set write with result message, then
-// applyEffects from what actually changed.
-func (s *Service) transitionFinish(ctx context.Context, tr transitionName, spec FinishSpec) (bool, error) {
+// transitionExpireThread runs open -> expired when a thread reaches its 7-day
+// closes_at deadline.
+func (s *Service) transitionExpireThread(ctx context.Context, id string, now time.Time) (bool, error) {
+	from := fromStates(trExpireThread)
+	var rep transitionReport
+	var won bool
+	err := s.st.tx(ctx, func(q *store.Queries) error {
+		rep, won = transitionReport{}, false
+		r, ok, err := getRequest(ctx, q, id)
+		if err != nil || !ok {
+			return err
+		}
+		if !slices.Contains(from, r.State) {
+			return nil
+		}
+		if r.ClosesAt.IsZero() || r.ClosesAt.After(now) {
+			return nil
+		}
+		ok, updated, err := closeRowTx(ctx, q, from, id, ReqExpired, "expired", &now, now)
+		if err != nil || !ok {
+			return err
+		}
+		won = true
+		rep = transitionReport{from: r.State, to: ReqExpired, req: updated}
+		return nil
+	})
+	if err != nil || !won {
+		return false, err
+	}
+	s.applyEffects(ctx, rep)
+	return true, nil
+}
+
+// transitionEndTurn runs a hub-initiated turn end (trLose, trExpireTurn,
+// trRejectGate) in one transaction: read, guard against from-states and spec
+// guards, append the target message, move to idle/waiting/closed, and fire
+// after-effects from what changed.
+func (s *Service) transitionEndTurn(ctx context.Context, tr transitionName, spec TurnEndSpec) (bool, error) {
 	from := fromStates(tr)
 	var rep transitionReport
 	var won bool
@@ -635,12 +839,12 @@ func (s *Service) transitionFinish(ctx context.Context, tr transitionName, spec 
 			if spec.ClaimedBefore != nil && (r.ClaimedAt.IsZero() || r.ClaimedAt.UnixMilli() >= spec.ClaimedBefore.UnixMilli()) {
 				return nil
 			}
-			ok, updated, m, err := finishRowTx(ctx, q, from, spec)
+			ok, updated, m, err := endTurnRowTx(ctx, q, from, r, spec)
 			if err != nil || !ok {
 				return err
 			}
 			won, msg = true, m
-			rep = transitionReport{from: r.State, to: spec.To, req: updated}
+			rep = transitionReport{from: r.State, to: updated.State, req: updated, turnOutcome: spec.Outcome}
 			return nil
 		})
 		return msg, err

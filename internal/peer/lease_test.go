@@ -32,7 +32,7 @@ func TestHelloLease(t *testing.T) {
 	if res := h.hello(t, haCaller, haInst, "r1"); len(res.Lost) != 0 || len(res.Cancel) != 0 {
 		t.Fatalf("hello reporting the run: %+v", res)
 	}
-	if _, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, State: ReqDone}); err != nil || discarded {
+	if _, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r1", Instance: haInst, Attempt: 1, Outcome: TurnDone}); err != nil || discarded {
 		t.Fatalf("result after the restart: discarded=%v err=%v", discarded, err)
 	}
 
@@ -48,7 +48,7 @@ func TestHelloLease(t *testing.T) {
 	if !slices.Equal(res.Lost, []string{"r2"}) {
 		t.Fatalf("lost %v, want r2", res.Lost)
 	}
-	if r := h.req(t, "r2"); r.State != ReqFailed || r.Reason != FailListenerLost {
+	if r := h.req(t, "r2"); r.State != ReqIdle || r.LastTurnOutcome != TurnFailed || r.Reason != FailListenerLost {
 		t.Fatalf("r2 %+v", r)
 	}
 	slices.Sort(res.Cancel)
@@ -56,14 +56,14 @@ func TestHelloLease(t *testing.T) {
 		t.Fatalf("cancel %v", res.Cancel)
 	}
 
-	// A late result for an expired request is discarded.
+	// A late result for a timed-out turn is discarded.
 	h.claim(t, "r3", 0)
 	clk.set(clk.now().Add(runExpiry))
 	if _, err := h.svc.Sweep(ctx, clk.now()); err != nil {
 		t.Fatal(err)
 	}
-	r, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r3", Instance: haInst, Attempt: 1, State: ReqDone, Summary: "late"})
-	if err != nil || !discarded || r.State != ReqFailed || r.Reason != FailTimeout || r.Summary != "" {
+	r, discarded, err := h.svc.PostResult(ctx, haCaller, ResultIn{ID: "r3", Instance: haInst, Attempt: 1, Outcome: TurnDone, Summary: "late"})
+	if err != nil || !discarded || r.State != ReqIdle || r.LastTurnOutcome != TurnFailed || r.Reason != FailTimeout || r.Summary != "" {
 		t.Fatalf("late result: %+v discarded=%v err=%v", r, discarded, err)
 	}
 	if ms := h.results(t, "r3"); len(ms) != 1 {
@@ -80,8 +80,8 @@ func TestResultFromOtherRunIsSuperseded(t *testing.T) {
 	h.request(t, "r1", "homeassistant")
 	h.claim(t, "r1", 0)
 	for _, in := range []ResultIn{
-		{ID: "r1", Instance: "ha-0", Attempt: 1, State: ReqDone},
-		{ID: "r1", Instance: haInst, Attempt: 2, State: ReqDone},
+		{ID: "r1", Instance: "ha-0", Attempt: 1, Outcome: TurnDone},
+		{ID: "r1", Instance: haInst, Attempt: 2, Outcome: TurnDone},
 	} {
 		if _, _, err := h.svc.PostResult(context.Background(), haCaller, in); err != ErrSuperseded {
 			t.Fatalf("%+v: %v", in, err)
@@ -118,7 +118,7 @@ func TestSilentHostLosesRuns(t *testing.T) {
 	if n, _ := h.svc.loseSilentHosts(ctx, clk.now()); n != 1 {
 		t.Fatal("not failed after the listener left")
 	}
-	if r := h.req(t, "r1"); r.State != ReqFailed || r.Reason != FailListenerLost {
+	if r := h.req(t, "r1"); r.State != ReqIdle || r.LastTurnOutcome != TurnFailed || r.Reason != FailListenerLost {
 		t.Fatalf("%+v", r)
 	}
 }

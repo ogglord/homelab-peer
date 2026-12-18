@@ -53,64 +53,150 @@ func SignedText(request string, round int64, fingerprint, decision string, expir
 	}, "\n")
 }
 
-// Scopes of an approve decision (docs/whole-request-approval.md in
-// homelab-peer): the parked step once, or the whole request.
+// Scopes of an approve decision (docs/threads.md in homelab-peer): the parked
+// step once, or the whole thread.
 const (
-	ScopeStep    = "step"
-	ScopeRequest = "request"
+	ScopeStep   = "step"
+	ScopeThread = "thread"
 )
 
-// SignedTextRequest is the exact text a phone signs to approve round of
-// request for the whole request: the parked step (fingerprint) once, and
-// the rest of the request whose content hash (RequestContentHash) is
-// content. Its first line differs from SignedText's, so neither signature
-// verifies as the other. There is no deny form: a deny is always signed
-// with SignedText.
-func SignedTextRequest(request string, round int64, fingerprint, content string, expires int64) string {
+// ThreadMsg is one message of a thread as signed in hemma-thread-v1 and shown
+// on the phone. Only starter messages enter ThreadContentText; target messages
+// are ignored by the hash.
+type ThreadMsg struct {
+	Seq  int64  `json:"seq"`
+	Side string `json:"side"` // "starter" or "target"
+	Text string `json:"text"`
+}
+
+// SignedTextThread is the exact text a phone signs to approve round of thread
+// request for the whole thread: the parked step (fingerprint) once, and the
+// rest of the thread whose content hash (ThreadContentHash) is content. Its
+// first line differs from SignedText's, so neither signature verifies as the
+// other. There is no deny form: a deny is always signed with SignedText.
+func SignedTextThread(request string, round int64, fingerprint, content string, expires int64) string {
 	return strings.Join([]string{
 		"hemma-approval-v2",
 		"request=" + request,
 		"round=" + strconv.FormatInt(round, 10),
 		"step=" + fingerprint,
-		"scope=" + ScopeRequest,
+		"scope=" + ScopeThread,
 		"content=" + content,
 		"decision=" + DecisionApprove,
 		"expires=" + strconv.FormatInt(expires, 10),
 	}, "\n")
 }
 
-// RequestContentText is the text whose SHA-256 a whole-request approval
-// signs: the fields the phone shows, the text last and verbatim. Lines are
-// joined by \n with none after the last.
-func RequestContentText(id, sender, host, text string) string {
-	return strings.Join([]string{
-		"hemma-request-v1",
-		"request=" + id,
-		"sender=" + sender,
-		"host=" + host,
-		"text=" + text,
-	}, "\n")
+// MaxDenyComment bounds an approver's optional unsigned deny comment in
+// UTF-16 code units (docs/homelab.md in hemma).
+const MaxDenyComment = 500
+
+// SanitizeDenyComment trims s, drops invalid UTF-8, strips control and Unicode
+// format/bidi characters (keeping \n and \t), and caps the result at
+// MaxDenyComment UTF-16 code units (ending a cut comment with "…"). Because
+// a deny comment is unsigned, a malformed or overlong value from a
+// compromised hub is cleaned or truncated rather than refusing a valid
+// signed deny.
+func SanitizeDenyComment(s string) string {
+	if !utf8.ValidString(s) {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r != '\n' && r != '\t' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s = strings.TrimSpace(b.String())
+	if s == "" {
+		return ""
+	}
+	if len(utf16.Encode([]rune(s))) <= MaxDenyComment {
+		return s
+	}
+	n := 0
+	for i, r := range s {
+		w := utf16.RuneLen(r)
+		if w < 0 {
+			w = 1
+		}
+		if n+w > MaxDenyComment-1 {
+			return s[:i] + "…"
+		}
+		n += w
+	}
+	return s
 }
 
-// RequestContentHash is the lowercase hex SHA-256 of RequestContentText.
-func RequestContentHash(id, sender, host, text string) string {
-	sum := sha256.Sum256([]byte(RequestContentText(id, sender, host, text)))
+// ThreadContentText is the text whose SHA-256 a whole-thread approval signs:
+// the thread id, starter host, target host, and one line per starter message
+// in order with its seq and the lowercase hex SHA-256 of its UTF-8 text.
+// Target messages are excluded. Lines are joined by \n with none after the
+// last.
+func ThreadContentText(id, sender, host string, msgs []ThreadMsg) string {
+	lines := make([]string, 0, 4+len(msgs))
+	lines = append(lines,
+		"hemma-thread-v1",
+		"thread="+id,
+		"sender="+sender,
+		"host="+host,
+	)
+	for _, m := range msgs {
+		if m.Side != "" && m.Side != "starter" {
+			continue
+		}
+		sum := sha256.Sum256([]byte(m.Text))
+		lines = append(lines, "message="+strconv.FormatInt(m.Seq, 10)+" "+hex.EncodeToString(sum[:]))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ThreadContentHash is the lowercase hex SHA-256 of ThreadContentText.
+func ThreadContentHash(id, sender, host string, msgs []ThreadMsg) string {
+	sum := sha256.Sum256([]byte(ThreadContentText(id, sender, host, msgs)))
 	return hex.EncodeToString(sum[:])
 }
 
-// Bounds shared by approval prompts and the whole-request offer
-// (docs/whole-request-approval.md): Hemma counts JavaScript string length
-// (UTF-16 units), and blank runs are capped so text cannot be pushed out of
-// sight on the phone.
+// Bounds shared by approval prompts and the whole-thread offer
+// (docs/threads.md): Hemma counts JavaScript string length (UTF-16 units),
+// blank runs are capped so text cannot be pushed out of sight on the phone,
+// and at most MaxPromptThreadMessages messages are shown on the approval
+// screen (target messages cut to MaxPromptTargetText UTF-16 units).
 const (
-	MaxPromptText = 4000
-	MaxBlankRun   = 16
+	MaxPromptText           = 4000
+	MaxPromptTargetText     = 500
+	MaxPromptThreadMessages = 20
+	MaxBlankRun             = 16
 )
 
 // FitsPromptText reports whether s is valid UTF-8 and fits uncut in a Hemma
 // prompt (at most MaxPromptText UTF-16 units).
 func FitsPromptText(s string) bool {
 	return utf8.ValidString(s) && len(utf16.Encode([]rune(s))) <= MaxPromptText
+}
+
+// FitsThreadPrompt reports whether msgs has 1..MaxPromptThreadMessages starter
+// messages whose texts are all valid UTF-8 and PlainText and together fit in
+// MaxPromptText UTF-16 units.
+func FitsThreadPrompt(msgs []ThreadMsg) bool {
+	total := 0
+	count := 0
+	for _, m := range msgs {
+		if m.Side != "" && m.Side != "starter" {
+			continue
+		}
+		count++
+		if count > MaxPromptThreadMessages || !utf8.ValidString(m.Text) || !PlainText(m.Text) {
+			return false
+		}
+		total += len(utf16.Encode([]rune(m.Text)))
+		if total > MaxPromptText {
+			return false
+		}
+	}
+	return count > 0
 }
 
 // SignedToken reports 1 to 64 printable ASCII characters without spaces:
